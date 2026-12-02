@@ -19,6 +19,7 @@ import os
 import re
 import sqlite3
 import subprocess
+import threading
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -38,7 +39,8 @@ DEFAULT_PRIORITY = 50
 # Schema 3 repoints tasks whose project was stored as an unregistered string.
 # Schema 4 turns activity into a global event log (see the table below).
 # Schema 5 adds task tags.
-SCHEMA_VERSION = 7
+# Schema 8 adds task revs and the sync_ops log for the PWA's offline sync.
+SCHEMA_VERSION = 8
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -56,6 +58,9 @@ CREATE TABLE IF NOT EXISTS projects (
 -- which can itself be a subtask, to any depth.
 -- project holds a projects.code. It is not a foreign key so project codes
 -- can be rewritten in bulk, but every write resolves it against the registry.
+-- rev goes up on every change to a task; field_revs maps each column that
+-- has changed to the rev it last changed at. /sync uses them to tell whether
+-- a field changed after the client last saw the task.
 CREATE TABLE IF NOT EXISTS tasks (
     id          INTEGER PRIMARY KEY,
     parent_id   INTEGER REFERENCES tasks(id) ON DELETE CASCADE,
@@ -67,7 +72,9 @@ CREATE TABLE IF NOT EXISTS tasks (
     recurrence  INTEGER,
     description TEXT NOT NULL DEFAULT '',
     created_at  TEXT NOT NULL,
-    updated_at  TEXT NOT NULL
+    updated_at  TEXT NOT NULL,
+    rev         INTEGER NOT NULL DEFAULT 0,
+    field_revs  TEXT NOT NULL DEFAULT '{}'
 );
 CREATE INDEX IF NOT EXISTS tasks_state ON tasks(state);
 
@@ -140,6 +147,17 @@ CREATE TABLE IF NOT EXISTS journal (
     updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS journal_date ON journal(entry_date);
+
+-- Every op the PWA has synced, by the id the client gave it, with the result
+-- it got, so a retried op is answered from here instead of applied twice.
+-- task_id is not a foreign key: the record outlives a deleted task.
+CREATE TABLE IF NOT EXISTS sync_ops (
+    op_id   TEXT PRIMARY KEY,
+    ts      TEXT NOT NULL,
+    status  TEXT NOT NULL,
+    task_id INTEGER,
+    result  TEXT NOT NULL
+);
 """
 
 
@@ -233,6 +251,10 @@ def _backup(conn, path: Path, version: int) -> None:
 
 def _upgrade(conn) -> None:
     version = int(conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()[0])
+    if "rev" not in {r[1] for r in conn.execute("PRAGMA table_info(tasks)")}:
+        # Schema 8, first because every later step that writes a task bumps rev.
+        conn.execute("ALTER TABLE tasks ADD COLUMN rev INTEGER NOT NULL DEFAULT 0")
+        conn.execute("ALTER TABLE tasks ADD COLUMN field_revs TEXT NOT NULL DEFAULT '{}'")
     if version < 4:
         # Runs first, since later steps log events. SQLite cannot relax
         # NOT NULL or change an FK action in place, so rebuild activity with
@@ -319,11 +341,24 @@ def _upgrade(conn) -> None:
     conn.execute("UPDATE meta SET value = ? WHERE key = 'schema_version'", (str(SCHEMA_VERSION),))
 
 
+# The connection a connect() block in this thread holds open, if any.
+_local = threading.local()
+
+
 @contextmanager
 def connect():
-    """Yield a connection; commits on success, rolls back on error."""
+    """Yield a connection; commits on success, rolls back on error.
+
+    Inside another connect() block on the same thread this yields that
+    block's connection and leaves committing to it, so one write function
+    can call others and have them all land in one transaction."""
+    outer = getattr(_local, "conn", None)
+    if outer is not None:
+        yield outer
+        return
     path = db_path()
     conn = _open(path)
+    _local.conn = conn
     try:
         key = str(path.resolve())
         if key not in _initialized:
@@ -335,6 +370,7 @@ def connect():
         conn.rollback()
         raise
     finally:
+        _local.conn = None
         conn.close()
 
 
@@ -476,9 +512,9 @@ def _insert_event(conn, scope: str, action: str, task_id: int | None = None,
 
 
 def _log_task(conn, task_id: int, action: str, ts: str | None = None, **data) -> None:
-    """Log a change to a task and bump its updated_at."""
+    """Log a change to a task and bump its updated_at and rev."""
     ts = _insert_event(conn, "task", action, task_id=task_id, ts=ts, **data)
-    conn.execute("UPDATE tasks SET updated_at = ? WHERE id = ?", (ts, task_id))
+    conn.execute("UPDATE tasks SET updated_at = ?, rev = rev + 1 WHERE id = ?", (ts, task_id))
 
 
 def _log_event(conn, scope: str, action: str, ref=None, task_id: int | None = None, **data) -> None:
@@ -487,8 +523,11 @@ def _log_event(conn, scope: str, action: str, ref=None, task_id: int | None = No
 
 
 def _touch(conn, task_id: int, **fields) -> None:
+    """Set task columns, bumping rev and recording it as each one's field rev."""
     cols = ", ".join(f"{k} = ?" for k in fields)
-    conn.execute(f"UPDATE tasks SET {cols} WHERE id = ?", (*fields.values(), task_id))
+    revs = ", ".join(f"'$.{k}', rev + 1" for k in fields)
+    conn.execute(f"UPDATE tasks SET {cols}, rev = rev + 1, field_revs = json_set(field_revs, {revs}) "
+                 "WHERE id = ?", (*fields.values(), task_id))
 
 
 # ── Row → dict ────────────────────────────────────────────────────────────────
@@ -507,6 +546,7 @@ def _base_dict(row) -> dict:
         "overdue":    bool(due and due < today()),
         "created":    row["created_at"],
         "updated":    row["updated_at"],
+        "rev":        row["rev"],
     }
 
 
@@ -609,23 +649,34 @@ def _dicts(conn, rows) -> list[dict]:
 _SNAPSHOT_KEYS = {"name", "parent"}
 
 
+def _details(conn, rows) -> list[dict]:
+    """Task dicts with description, notes and activity."""
+    tasks = _dicts(conn, rows)
+    if not tasks:
+        return []
+    ids = [t["id"] for t in tasks]
+    marks = ",".join("?" * len(ids))
+    notes: dict[int, list] = {tid: [] for tid in ids}
+    for r in conn.execute(
+        f"SELECT id, task_id, ts, text, source FROM notes WHERE task_id IN ({marks}) ORDER BY ts, id", ids
+    ):
+        notes[r["task_id"]].append({"id": r["id"], "ts": r["ts"], "text": r["text"], "source": r["source"]})
+    activity: dict[int, list] = {tid: [] for tid in ids}
+    for r in conn.execute(
+        f"SELECT task_id, ts, action, data FROM activity WHERE task_id IN ({marks}) ORDER BY ts, id", ids
+    ):
+        activity[r["task_id"]].append(
+            {"ts": r["ts"], "action": r["action"],
+             **{k: v for k, v in json.loads(r["data"] or "{}").items() if k not in _SNAPSHOT_KEYS}})
+    for t, row in zip(tasks, rows):
+        t["description"] = row["description"]
+        t["notes"] = notes[t["id"]]
+        t["activity"] = activity[t["id"]]
+    return tasks
+
+
 def _detail(conn, row) -> dict:
-    d = _dicts(conn, [row])[0]
-    d["description"] = row["description"]
-    d["notes"] = [
-        {"id": r["id"], "ts": r["ts"], "text": r["text"], "source": r["source"]}
-        for r in conn.execute(
-            "SELECT id, ts, text, source FROM notes WHERE task_id = ? ORDER BY ts, id", (row["id"],)
-        )
-    ]
-    d["activity"] = [
-        {"ts": r["ts"], "action": r["action"],
-         **{k: v for k, v in json.loads(r["data"] or "{}").items() if k not in _SNAPSHOT_KEYS}}
-        for r in conn.execute(
-            "SELECT ts, action, data FROM activity WHERE task_id = ? ORDER BY ts, id", (row["id"],)
-        )
-    ]
-    return d
+    return _details(conn, [row])[0]
 
 
 def render_worklog(notes: list[dict], ids: bool = False) -> str:
@@ -733,6 +784,18 @@ def resolve_task(ref: str) -> dict:
 def get_task(ref: str) -> dict:
     with connect() as c:
         return _detail(c, _resolve(c, ref))
+
+
+def active_details() -> list[dict]:
+    """Full details of every active top-level task and everything below it:
+    what the PWA keeps to show offline."""
+    with connect() as c:
+        return _details(c, c.execute(
+            "WITH RECURSIVE tree(id) AS ("
+            " SELECT id FROM tasks WHERE parent_id IS NULL AND state = 'active'"
+            " UNION ALL SELECT t.id FROM tasks t JOIN tree ON t.parent_id = tree.id)"
+            " SELECT tasks.* FROM tasks JOIN tree USING (id) ORDER BY tasks.id"
+        ).fetchall())
 
 
 def _find_subtasks(conn, parent_id: int, ref: str, states=SUBTASK_STATES) -> list:
@@ -1029,16 +1092,18 @@ def create_task(name: str, project: str | None = None, priority: int | str | Non
         return _dicts(c, [c.execute("SELECT * FROM tasks WHERE id = ?", (tid,)).fetchone()])[0]
 
 
-def complete_task(ref: str, note: str | None = None, source: str | None = None) -> dict:
+def complete_task(ref: str, note: str | None = None, source: str | None = None,
+                  done_on: str | None = None) -> dict:
     """Complete a task. A recurring task instead advances its due date by its
-    interval (from the current due date, or today if it has none).
+    interval (from the current due date, or else from the day it was done:
+    done_on, a YYYY-MM-DD date, or today).
     Returns {"task": dict, "recurring": bool, "next_due": str|None}."""
     with connect() as c:
         row = _resolve(c, ref)
         tid = row["id"]
         result = {"recurring": False, "next_due": None}
         if row["recurrence"]:
-            base = datetime.strptime(row["due"], "%Y-%m-%d") if row["due"] else datetime.now()
+            base = datetime.strptime(row["due"] or validate_date(done_on or today()), "%Y-%m-%d")
             next_due = (base + timedelta(days=row["recurrence"])).strftime("%Y-%m-%d")
             _touch(c, tid, due=next_due)
             _log_task(c, tid, "completed_recurring", next_due=next_due, source=source)
@@ -1359,6 +1424,238 @@ def delete_subtask(ref: str, sub_ref: str, source: str | None = None) -> dict:
         return {"parent": _base_dict(parent), **_base_dict(sub)}
 
 
+# ── Offline sync ──────────────────────────────────────────────────────────────
+# The PWA queues writes made offline as ops and sends them to /api/sync in
+# order: {"id": <client uuid>, "op": <name>, "base_rev": <n>, "args": {...}},
+# with names and args as in apply_changes. args["task"] is '#id', or '$<op id>'
+# for the task an earlier create_task or add_subtask op made. base_rev is the
+# task's rev when the client last saw it: an op that overwrites a field is
+# rejected if someone else changed that field since. Notes, tags and new
+# subtasks merge, so they need no base_rev.
+#
+# Each op comes back applied, rejected (a conflict or an invalid op; final,
+# and answered the same way if sent again), or held (it waits on an op that
+# was not applied; the client sends it again later). Earlier ops in the same
+# batch that touched the same task never conflict with later ones.
+
+SYNC_OVERWRITES = {
+    "rename_task": ("name",), "update_description": ("description",), "set_due": ("due",),
+    "set_recurrence": ("recurrence",), "reprioritize_task": ("priority",),
+    "reproject_task": ("project",), "move_task": ("state",),
+}
+SYNC_OPS = {*SYNC_OVERWRITES, "create_task", "add_subtask", "add_note", "tag_task", "untag_task",
+            "done_task", "delete_task"}
+# Columns a delete is checked against: deleting a task someone else has
+# since edited is a conflict.
+_TASK_FIELDS = ("name", "description", "due", "recurrence", "priority", "project", "state")
+
+
+class SyncConflict(Conflict):
+    def __init__(self, task_id: int, field: str, current):
+        super().__init__(f"#{task_id}'s {field} has changed since this edit was made")
+        self.conflict = {"field": field, "current": current}
+
+
+class _Held(Exception):
+    pass
+
+
+def sync(ops) -> list[dict]:
+    """Apply the PWA's queued ops in order and return one result per op."""
+    if not isinstance(ops, list):
+        raise ToledoError("ops must be a list")
+    # made: op id → the task its create made. ours: (task id, field) → the
+    # field rev an op in this batch set. blocked: tasks with an op that was
+    # not applied, so the ops after it wait.
+    st = {"made": {}, "ours": {}, "blocked": set()}
+    return [_sync_op(op if isinstance(op, dict) else {}, st) for op in ops]
+
+
+def _sync_remember(st: dict, op_id: str, res: dict) -> None:
+    if res["status"] == "applied":
+        if res["op"] in ("create_task", "add_subtask"):
+            st["made"][op_id] = res["task_id"]
+        for f, rev in res.get("field_revs", {}).items():
+            st["ours"][(res["task_id"], f)] = rev
+    elif res.get("task_id"):
+        st["blocked"].add(res["task_id"])
+
+
+def _sync_op(op: dict, st: dict) -> dict:
+    op_id = str(op.get("id") or "").strip()
+    name = op.get("op")
+    if not op_id:
+        return {"id": None, "op": name, "status": "rejected", "error": "op id is required"}
+    with connect() as c:
+        rec = c.execute("SELECT result FROM sync_ops WHERE op_id = ?", (op_id,)).fetchone()
+    if rec:
+        res = json.loads(rec["result"])
+        _sync_remember(st, op_id, res)
+        return res
+    args = op.get("args") if isinstance(op.get("args"), dict) else {}
+    out = {"id": op_id, "op": name}
+    tid = None
+    try:
+        with connect() as c:
+            c.execute("BEGIN IMMEDIATE")
+            if name not in SYNC_OPS:
+                raise ToledoError(f"unknown op '{name}'")
+            row = None
+            if name != "create_task":
+                tid = _sync_target(c, args.get("task"), st)
+                if tid in st["blocked"]:
+                    raise _Held(f"an earlier op on #{tid} was not applied")
+                row = c.execute("SELECT * FROM tasks WHERE id = ?", (tid,)).fetchone()
+                if not row and name != "delete_task":
+                    raise NotFound(f"#{tid} no longer exists")
+            if row is None and name == "delete_task":
+                res = {**out, "status": "applied", "task_id": tid, "rev": None, "changed": False}
+            elif row is not None and _sync_noop(c, name, row, args):
+                res = {**out, "status": "applied", "task_id": tid, "rev": row["rev"], "changed": False}
+            else:
+                if row is not None:
+                    _sync_check(name, row, op.get("base_rev"), st)
+                before = json.loads(row["field_revs"]) if row is not None else {}
+                tid = _sync_apply(c, name, row, args)
+                after = c.execute("SELECT rev, field_revs FROM tasks WHERE id = ?", (tid,)).fetchone()
+                res = {**out, "status": "applied", "task_id": tid, "rev": after and after["rev"],
+                       "changed": True}
+                if after:
+                    revs = json.loads(after["field_revs"])
+                    res["field_revs"] = {f: r for f, r in revs.items() if before.get(f) != r}
+            c.execute("INSERT INTO sync_ops (op_id, ts, status, task_id, result) VALUES (?, ?, ?, ?, ?)",
+                      (op_id, now_iso(), "applied", res["task_id"], json.dumps(res)))
+    except _Held as e:
+        if tid:
+            st["blocked"].add(tid)
+        return {**out, "status": "held", "task_id": tid, "reason": str(e)}
+    except ToledoError as e:
+        res = {**out, "status": "rejected", "task_id": tid, "error": str(e)}
+        if isinstance(e, SyncConflict):
+            res["conflict"] = {**e.conflict, "attempted": args}
+        with connect() as c:
+            c.execute("INSERT OR IGNORE INTO sync_ops (op_id, ts, status, task_id, result) "
+                      "VALUES (?, ?, ?, ?, ?)", (op_id, now_iso(), "rejected", tid, json.dumps(res)))
+    _sync_remember(st, op_id, res)
+    return res
+
+
+def _sync_target(c, ref, st: dict) -> int:
+    """The task id an op's args["task"] names."""
+    ref = str(ref or "").strip()
+    if ref.startswith("$") and len(ref) > 1:
+        made = st["made"].get(ref[1:])
+        if made is None:
+            r = c.execute("SELECT task_id FROM sync_ops WHERE op_id = ? AND status = 'applied'",
+                          (ref[1:],)).fetchone()
+            if not r:
+                raise _Held(f"waits on {ref}, which has not been applied")
+            made = r[0]
+        return made
+    if ref.startswith("#") and ref[1:].isdigit():
+        return int(ref[1:])
+    raise ToledoError("task must be '#id', or '$' and the id of the op that created it")
+
+
+def _own_tags(c, row) -> tuple[list[str], list[str]]:
+    """A task's tags, and those of them it inherits."""
+    d = _dicts(c, [row])[0]
+    return d["tags"], d.get("inherited_tags", [])
+
+
+def _sync_noop(c, name: str, row, args: dict) -> bool:
+    """Whether the op would leave the task as it already is."""
+    if name == "rename_task":
+        return (args.get("name") or "").strip() == row["name"]
+    if name == "update_description":
+        return (args.get("description") or "") == row["description"]
+    if name == "set_due":
+        return ((args.get("due") or "").strip() or None) == row["due"]
+    if name == "set_recurrence":
+        try:
+            return (int(args.get("interval") or 0) or None) == row["recurrence"]
+        except (TypeError, ValueError):
+            raise ToledoError(f"interval must be a whole number, got '{args.get('interval')}'")
+    if name == "reprioritize_task":
+        return parse_priority(args.get("priority")) == row["priority"]
+    if name == "reproject_task":
+        return _project_code(c, args.get("project")) == row["project"]
+    if name == "move_task":
+        return args.get("state") == row["state"]
+    if name == "done_task":
+        return row["state"] != "active"
+    if name == "tag_task":
+        return set(parse_tags(args.get("tags"))) <= set(_own_tags(c, row)[0])
+    if name == "untag_task":
+        tags, inherited = _own_tags(c, row)
+        return not set(parse_tags(args.get("tags"))) & (set(tags) - set(inherited))
+    return False
+
+
+def _sync_check(name: str, row, base_rev, st: dict) -> None:
+    """Reject an op whose fields someone else has changed since base_rev."""
+    fields = SYNC_OVERWRITES.get(name)
+    if name == "done_task" and row["recurrence"]:
+        fields = ("due",)   # completing it again would skip a due date
+    elif name == "delete_task":
+        fields = _TASK_FIELDS
+    if not fields:
+        return
+    if not isinstance(base_rev, int) or isinstance(base_rev, bool) or base_rev < 0:
+        raise ToledoError(f"{name} needs base_rev, the task's rev when it was last seen")
+    revs = json.loads(row["field_revs"])
+    for f in fields:
+        rev = revs.get(f, 0)
+        if rev > base_rev and rev != st["ours"].get((row["id"], f)):
+            raise SyncConflict(row["id"], f, row[f])
+
+
+def _sync_apply(c, name: str, row, args: dict) -> int:
+    """Apply an op through the usual write functions; returns its task's id."""
+    ref = f"#{row['id']}" if row is not None else None
+    sub = row is not None and row["parent_id"] is not None
+    parent = f"#{row['parent_id']}" if sub else None
+    if name == "create_task":
+        return create_task(args.get("name"), project=args.get("project"), priority=args.get("priority"),
+                           due=args.get("due"), recurrence=args.get("recurrence"),
+                           description=args.get("description"), tags=args.get("tags"))["id"]
+    if name == "add_subtask":
+        return add_subtask(ref, args.get("name"), priority=args.get("priority"), due=args.get("due"),
+                           description=args.get("description"))["id"]
+    if name == "rename_task":
+        rename_task(ref, args.get("name"))
+    elif name == "update_description":
+        set_description(ref, args.get("description") or "")
+    elif name == "set_due":
+        set_due(ref, args.get("due"))
+    elif name == "set_recurrence":
+        set_recurrence(ref, args.get("interval"))
+    elif name == "reprioritize_task":
+        set_priority(ref, args.get("priority"))
+    elif name == "reproject_task":
+        set_project(ref, args.get("project"))
+    elif name == "move_task" and sub and args.get("state") in SUBTASK_STATES:
+        set_subtask_state(parent, ref, args["state"])
+    elif name == "move_task":
+        move_task(ref, args.get("state"))
+    elif name == "done_task" and sub and not row["recurrence"]:
+        set_subtask_state(parent, ref, "completed")
+    elif name == "done_task":
+        done_on = args.get("done_at")
+        complete_task(ref, note=args.get("note"), done_on=done_on and str(done_on)[:10])
+    elif name == "delete_task" and sub:
+        delete_subtask(parent, ref)
+    elif name == "delete_task":
+        delete_task(ref)
+    elif name == "add_note":
+        add_note(ref, args.get("note"))
+    elif name == "tag_task":
+        tag_task(ref, args.get("tags"))
+    elif name == "untag_task":
+        untag_task(ref, args.get("tags"))
+    return row["id"]
+
+
 # ── Projects ──────────────────────────────────────────────────────────────────
 
 def list_projects() -> dict[str, dict]:
@@ -1498,8 +1795,8 @@ def _move_project_tasks(conn, old: str, new: str, source: str | None = None) -> 
     """Move every task and subtask in project old to new. Returns how many
     top-level tasks moved."""
     rows = conn.execute("SELECT id, parent_id FROM tasks WHERE project = ?", (old,)).fetchall()
-    conn.execute("UPDATE tasks SET project = ? WHERE project = ?", (new, old))
     for r in rows:
+        _touch(conn, r["id"], project=new)
         _log_task(conn, r["id"], "reprojected", old_project=old, new_project=new, via="merge",
                   source=source)
     return sum(1 for r in rows if r["parent_id"] is None)
@@ -1563,6 +1860,7 @@ def rename_tag(old, new, source: str | None = None) -> tuple[str, str, int]:
         if not ids:
             raise NotFound(f"No task has tag #{old}")
         merged = c.execute("SELECT 1 FROM task_tags WHERE tag = ? LIMIT 1", (new,)).fetchone()
+        c.execute(f"UPDATE tasks SET rev = rev + 1 WHERE id IN ({','.join('?' * len(ids))})", ids)
         c.execute("UPDATE OR IGNORE task_tags SET tag = ? WHERE tag = ?", (new, old))
         c.execute("DELETE FROM task_tags WHERE tag = ?", (old,))
         _log_event(c, "tag", "tag_merged" if merged else "tag_renamed", old, new=new,

@@ -67,7 +67,7 @@ def _subtasks_to_dict(subs: list[dict]) -> dict:
         out[s["state"]].append({
             "id": s["id"], "ref": f"#{s['id']}", "name": s["name"], "priority": s["priority"],
             "due": s["due"], "state": s["state"], "overdue": s["overdue"],
-            "recurrence": s["recurrence"], "updated": s["updated"],
+            "recurrence": s["recurrence"], "updated": s["updated"], "rev": s["rev"],
             "tags": s["tags"], "inherited_tags": s["inherited_tags"],
             "subtasks": _subtasks_to_dict(s.get("subtasks", [])),
         })
@@ -92,6 +92,7 @@ def task_to_dict(d: dict) -> dict:
         "recurrence": d["recurrence"],
         "overdue":    d["overdue"],
         "updated":    d["updated"],
+        "rev":        d["rev"],
         "ancestors":  d.get("ancestors", []),
         "subtasks":   _subtasks_to_dict(d.get("subtasks", [])),
     }
@@ -161,6 +162,12 @@ def sw():
 
 # ── Tasks ─────────────────────────────────────────────────────────────────────
 
+def task_list(states, project=None, tags=None, match_all=False) -> list[dict]:
+    tasks = [task_to_dict(d) for d in db.list_tasks(states, project, tags, match_all)]
+    tasks.sort(key=lambda x: (-x["priority"], x["due"] or "9999"))
+    return tasks
+
+
 @app.route("/api/tasks", methods=["GET"])
 def list_tasks():
     project_filter = (request.args.get("project") or "").upper() or None
@@ -173,9 +180,25 @@ def list_tasks():
 
     tags = request.args.get("tag")
     match_all = request.args.get("match") == "all"
-    tasks = [task_to_dict(d) for d in db.list_tasks(states, project_filter, tags, match_all)]
-    tasks.sort(key=lambda x: (-x["priority"], x["due"] or "9999"))
-    return jsonify(tasks)
+    return jsonify(task_list(states, project_filter, tags, match_all))
+
+
+@app.route("/api/sync", methods=["POST"])
+def sync():
+    """Apply the PWA's queued offline ops (see toledo_db.sync) and return
+    their results with a fresh snapshot: the task list as /api/tasks gives
+    it, full details of every active task, and the projects and tags."""
+    results = db.sync((request.get_json(silent=True) or {}).get("ops") or [])
+    with db.connect() as c:
+        c.execute("BEGIN")   # one read transaction, so the snapshot's parts agree
+        snapshot = {
+            "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "tasks": task_list(["active", "completed"]),
+            "details": {str(d["id"]): task_to_dict(d) for d in db.active_details()},
+            "projects": db.list_projects(),
+            "tags": db.list_tags(),
+        }
+    return jsonify({"results": results, "snapshot": snapshot})
 
 
 @app.route("/api/tasks/<ref>", methods=["GET"])
