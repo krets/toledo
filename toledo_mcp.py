@@ -338,6 +338,10 @@ merge_projects / remove_project, rename_tag, add_journal / update_journal, \
 update_glossary / remove_glossary. All of them also work as ops in apply_changes; if a \
 write tool is not loaded, apply_changes alone covers every write op.
 
+Omitting an optional field leaves it as it is. To clear one, pass an empty string \
+(due, description, glossary notes, journal title) or 0 (recurrence); each tool's \
+schema says which fields can be cleared.
+
 Toledo ships guided-session prompts:
 - morning_planning: start-of-day "what should I work on" session
 - end_of_day_dump: end-of-day brain dump reconciled against tasks and the glossary
@@ -405,7 +409,7 @@ async def list_tools() -> list[types.Tool]:
                     "state":   {"type": "string", "enum": ["active","completed","archive","all"],
                                 "description": "Filter by task state (default: active)"},
                     "project": {"type": "string",
-                                "description": "Filter by project name (e.g. Chores)"},
+                                "description": "Filter by project name (e.g. Chores); omitted or empty: every project"},
                     "tags":    {**TAGS, "description": "Only tasks with any of these tags"},
                     "match":   {"type": "string", "enum": ["any", "all"],
                                 "description": "'all' keeps only tasks with every tag given (default: any)"},
@@ -437,14 +441,14 @@ async def list_tools() -> list[types.Tool]:
                 "type": "object",
                 "properties": {
                     "name":        {"type": "string", "description": "Task name"},
-                    "project":     {"type": "string", "description": "Project name (e.g. Chores). Defaults to General"},
+                    "project":     {"type": "string", "description": "Project name (e.g. Chores). Omitted or empty: General"},
                     "tags":        TAGS,
-                    "priority":    {"type": ["integer", "string"], "description": "Priority 1–99 (higher = more important) or a label like High or Med-Low. Default 50"},
-                    "due":         {"type": "string", "description": "Due date YYYY-MM-DD"},
-                    "recurrence":  {"type": "integer", "description": "Repeat every N days"},
-                    "description": {"type": "string", "description": "Task description (Markdown)"},
-                    "note":        {"type": "string", "description": "Initial note for the worklog"},
-                    "subtasks":    {"type": "array", "description": "Subtasks to add: names, or {name, priority, due} objects",
+                    "priority":    {"type": ["integer", "string"], "description": "Priority 1–99 (higher = more important) or a label like High or Med-Low. Omitted or empty: 50"},
+                    "due":         {"type": "string", "description": "Due date YYYY-MM-DD. Omitted or empty: no due date"},
+                    "recurrence":  {"type": "integer", "description": "Repeat every N days. Omitted or 0: not recurring"},
+                    "description": {"type": "string", "description": "Task description (Markdown). Omitted or empty: a '# <name>' heading placeholder"},
+                    "note":        {"type": "string", "description": "Initial note for the worklog. Omitted or blank: no note"},
+                    "subtasks":    {"type": "array", "description": "Subtasks to add: names, or {name, priority, due} objects (same defaults as add_subtask)",
                                     "items": {"anyOf": [
                                         {"type": "string"},
                                         {"type": "object", "properties": {
@@ -471,14 +475,17 @@ async def list_tools() -> list[types.Tool]:
                 "type": "object",
                 "properties": {
                     "task": TASK_REF,
-                    "note": {"type": "string", "description": "Optional closing note to add to the worklog"},
+                    "note": {"type": "string", "description": "Optional closing note to add to the worklog; blank adds none"},
                 },
                 "required": ["task"],
             },
         ),
         types.Tool(
             name="move_task",
-            description="Move a task to a different state (active/completed/archive).",
+            description=(
+                "Move a task to a different state (active/completed/archive). Moving it to the "
+                "state it is already in is a no-op, not an error."
+            ),
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -506,14 +513,18 @@ async def list_tools() -> list[types.Tool]:
                 "type": "object",
                 "properties": {
                     "task": TASK_REF,
-                    "name": {"type": "string", "description": "New name"},
+                    "name": {"type": "string", "description": "New name; cannot be empty"},
                 },
                 "required": ["task", "name"],
             },
         ),
         types.Tool(
             name="reprioritize_task",
-            description="Change a task's priority (1–99, higher = more important, or a label like High or Med-Low).",
+            description=(
+                "Change a task's priority (1–99, higher = more important, or a label like High or "
+                "Med-Low). Every task has a priority, so it cannot be cleared; 50 (Medium) is the "
+                "default. Fails if the task already has that priority."
+            ),
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -525,7 +536,11 @@ async def list_tools() -> list[types.Tool]:
         ),
         types.Tool(
             name="reproject_task",
-            description="Move a task to a different project.",
+            description=(
+                "Move a task to a different project; its subtasks move with it. Every task has "
+                "exactly one project, so it cannot be cleared. Fails on a subtask (subtasks follow "
+                "their parent) or if the task is already in that project."
+            ),
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -537,7 +552,10 @@ async def list_tools() -> list[types.Tool]:
         ),
         types.Tool(
             name="tag_task",
-            description="Add tags to a task. Tags it already has are left alone. Subtasks share their parent's tags.",
+            description=(
+                "Add tags to a task. Tags it already has are left alone; it fails only if it "
+                "already has all of them. Subtasks share their parent's tags, so tag the parent."
+            ),
             inputSchema={
                 "type": "object",
                 "properties": {"task": TASK_REF, "tags": TAGS},
@@ -546,7 +564,10 @@ async def list_tools() -> list[types.Tool]:
         ),
         types.Tool(
             name="untag_task",
-            description="Remove tags from a task.",
+            description=(
+                "Remove tags from a task. Tags it doesn't have are ignored; it fails only if it "
+                "has none of them. To remove every tag, list them all (get_task shows them)."
+            ),
             inputSchema={
                 "type": "object",
                 "properties": {"task": TASK_REF, "tags": TAGS},
@@ -555,12 +576,12 @@ async def list_tools() -> list[types.Tool]:
         ),
         types.Tool(
             name="set_due",
-            description="Set or update a task's due date.",
+            description="Set, update, or clear a task's due date. Pass due=\"\" (empty string) to clear it.",
             inputSchema={
                 "type": "object",
                 "properties": {
                     "task": TASK_REF,
-                    "due":  {"type": "string", "description": "YYYY-MM-DD, or empty string to clear"},
+                    "due":  {"type": ["string", "null"], "description": "YYYY-MM-DD, or \"\" (or null) to clear the due date"},
                 },
                 "required": ["task", "due"],
             },
@@ -568,14 +589,15 @@ async def list_tools() -> list[types.Tool]:
         types.Tool(
             name="set_recurrence",
             description=(
-                "Set, update, or clear a task's recurrence interval (days). "
+                "Set, update, or clear a task's recurrence interval (days). Pass interval=0 to clear it; "
+                "the due date is kept. "
                 "Recurring tasks advance their due date instead of completing when done_task is called."
             ),
             inputSchema={
                 "type": "object",
                 "properties": {
                     "task":     TASK_REF,
-                    "interval": {"type": "integer", "description": "Repeat every N days, or 0 to clear recurrence"},
+                    "interval": {"type": "integer", "minimum": 0, "description": "Repeat every N days, or 0 (or null) to clear recurrence"},
                 },
                 "required": ["task", "interval"],
             },
@@ -585,13 +607,14 @@ async def list_tools() -> list[types.Tool]:
             description=(
                 "Append a timestamped note to a task's worklog. To change an existing note, "
                 "pass its note_id (the '#id' get_task shows in the note's heading) with the "
-                "replacement text in note, or with delete=true to remove it."
+                "replacement text in note, or with delete=true to remove it. A note cannot be blank: "
+                "to empty one, delete it."
             ),
             inputSchema={
                 "type": "object",
                 "properties": {
                     "task": TASK_REF,
-                    "note": {"type": "string", "description": "Note text; the new text when note_id is given"},
+                    "note": {"type": "string", "description": "Note text; the new text when note_id is given. Must not be blank"},
                     "note_id": {"type": "integer", "description": "Existing note to edit or delete"},
                     "delete": {"type": "boolean", "description": "With note_id, delete that note (note not needed)"},
                 },
@@ -600,12 +623,16 @@ async def list_tools() -> list[types.Tool]:
         ),
         types.Tool(
             name="update_description",
-            description="Replace a task's description (Markdown).",
+            description=(
+                "Replace a task's whole description (Markdown); it does not append, so include any "
+                "text to keep. Pass description=\"\" to clear it. The previous text is kept in "
+                "the task's description history."
+            ),
             inputSchema={
                 "type": "object",
                 "properties": {
                     "task":        TASK_REF,
-                    "description": {"type": "string"},
+                    "description": {"type": "string", "description": "The full new description, or \"\" to clear it"},
                 },
                 "required": ["task", "description"],
             },
@@ -618,8 +645,8 @@ async def list_tools() -> list[types.Tool]:
                 "properties": {
                     "task":     {"type": "string", "description": "Parent task ('#id' or partial name)"},
                     "name":     {"type": "string"},
-                    "priority": {"type": ["integer", "string"], "default": 50, "description": "1–99, higher = more important, or a label like High"},
-                    "due":      {"type": "string", "description": "YYYY-MM-DD"},
+                    "priority": {"type": ["integer", "string"], "default": 50, "description": "1–99, higher = more important, or a label like High. Omitted or empty: 50"},
+                    "due":      {"type": "string", "description": "YYYY-MM-DD. Omitted or empty: no due date; change it later with set_due on the subtask's #id"},
                 },
                 "required": ["task", "name"],
             },
@@ -783,7 +810,7 @@ async def list_tools() -> list[types.Tool]:
                 "type": "object",
                 "properties": {
                     "name":  {"type": "string", "description": "Project name"},
-                    "color": {"type": "string", "description": "Hex color e.g. #3498db"},
+                    "color": {"type": "string", "description": "Hex color e.g. #3498db. Omitted: no color"},
                 },
                 "required": ["name"],
             },
@@ -856,9 +883,9 @@ async def list_tools() -> list[types.Tool]:
                 "type": "object",
                 "properties": {
                     "name":     {"type": "string", "description": "Correct form of the name, e.g. 'PeriGuard'"},
-                    "notes":    {"type": "string", "description": "Facts the user stated about it (who or what it is). Replaces the existing notes; omit to keep them"},
+                    "notes":    {"type": "string", "description": "Facts the user stated about it (who or what it is). Replaces the existing notes; omit to keep them, \"\" to clear them"},
                     "variants": {"type": "array", "items": {"type": "string"}, "description": "Misheard or misspelled forms to read as this name; added to the existing ones"},
-                    "remove_variants": {"type": "array", "items": {"type": "string"}, "description": "Variants to drop from the entry"},
+                    "remove_variants": {"type": "array", "items": {"type": "string"}, "description": "Variants to drop from the entry (ones it doesn't have are ignored)"},
                     "rename_to": {"type": "string", "description": "Rename the entry named 'name' to this spelling; its notes and variants are kept"},
                 },
                 "required": ["name"],
@@ -877,8 +904,8 @@ async def list_tools() -> list[types.Tool]:
                 "properties": {
                     "raw":     {"type": "string", "description": "The dump as the user gave it, with only misheard glossary terms corrected"},
                     "summary": {"type": "string", "description": "Revised/summarized version (Markdown)"},
-                    "title":   {"type": "string", "description": "Optional short title"},
-                    "date":    {"type": "string", "description": "YYYY-MM-DD the entry belongs to (default: today)"},
+                    "title":   {"type": "string", "description": "Optional short title. Omitted or empty: no title"},
+                    "date":    {"type": "string", "description": "YYYY-MM-DD the entry belongs to. Omitted or empty: today"},
                 },
                 "required": ["raw"],
             },
@@ -918,8 +945,10 @@ async def list_tools() -> list[types.Tool]:
         types.Tool(
             name="update_journal",
             description=(
-                "Revise a journal entry. Only the fields given change. 'entry' is an id, or a "
-                "date/'latest' that names exactly one entry."
+                "Revise a journal entry. Only the fields given change; omitted fields keep their "
+                "value. Pass title=\"\" to clear the title. raw or summary can be cleared with \"\" "
+                "only while the other still has text. The date can be moved but not cleared. "
+                "'entry' is an id, or a date/'latest' that names exactly one entry."
             ),
             inputSchema={
                 "type": "object",
@@ -927,7 +956,7 @@ async def list_tools() -> list[types.Tool]:
                     "entry":   {"type": "string", "description": "Id, date, or 'latest'"},
                     "summary": {"type": "string", "description": "New summary (Markdown)"},
                     "raw":     {"type": "string", "description": "New raw text"},
-                    "title":   {"type": "string"},
+                    "title":   {"type": "string", "description": "New title, or \"\" to clear it"},
                     "date":    {"type": "string", "description": "Move the entry to another day, YYYY-MM-DD"},
                 },
                 "required": ["entry"],
@@ -1052,7 +1081,11 @@ def _document_batch_ops(tools: list[types.Tool]) -> None:
     sigs = "; ".join(_op_signature(by_name[o]) for o in sorted(BATCH_OPS))
     by_name["apply_changes"].description += (
         f" Arguments per op (? = optional): {sigs}. Use each tool's own argument names, "
-        "e.g. create_task takes 'name', not 'task'."
+        "e.g. create_task takes 'name', not 'task'. An omitted optional argument leaves "
+        "that field as it is. To clear a field: set_due due=\"\", set_recurrence "
+        "interval=0, update_description description=\"\", update_glossary notes=\"\", "
+        "update_journal title=\"\"; delete a note with add_note note_id + delete=true. "
+        "Priority and project cannot be cleared, only changed."
     )
 
 
