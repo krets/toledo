@@ -111,6 +111,17 @@ def require_json(*fields):
     return data, None, None
 
 
+def int_arg(name: str, default: int) -> int:
+    """An integer query parameter; a malformed one is the client's error."""
+    value = request.args.get(name)
+    if value is None or value == "":
+        return default
+    try:
+        return int(value)
+    except ValueError:
+        raise db.ToledoError(f"'{name}' must be a whole number, got '{value}'")
+
+
 @app.errorhandler(db.ToledoError)
 def toledo_error(e):
     return jsonify({"error": str(e)}), e.status
@@ -343,7 +354,7 @@ def task_subrename(ref):
 
 @app.route("/api/upcoming", methods=["GET"])
 def upcoming():
-    days = int(request.args.get("days", 7))
+    days = int_arg("days", 7)
     return jsonify([task_to_dict(d) for d in db.upcoming(days)])
 
 
@@ -409,7 +420,7 @@ def list_journal():
     """Entries newest first, without full text. ?q= searches, ?since=/&until=
     bound the date, ?limit=/&offset= page through."""
     a = request.args
-    return jsonify(db.list_journal(limit=int(a.get("limit", 50)), offset=int(a.get("offset", 0)),
+    return jsonify(db.list_journal(limit=int_arg("limit", 50), offset=int_arg("offset", 0),
                                    query=a.get("q"), since=a.get("since"), until=a.get("until")))
 
 
@@ -548,7 +559,7 @@ def list_activity():
     ?limit=/&offset= page through."""
     a = request.args
     return jsonify(db.list_activity(
-        limit=int(a.get("limit", 100)), offset=int(a.get("offset", 0)),
+        limit=int_arg("limit", 100), offset=int_arg("offset", 0),
         oldest_first=a.get("order") == "asc", **_activity_filters(),
     ))
 

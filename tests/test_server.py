@@ -65,6 +65,19 @@ def test_create_requires_name(client):
     assert r.status_code == 400 and "name" in r.json["error"]
 
 
+@pytest.mark.parametrize("url", [
+    "/api/upcoming?days=abc", "/api/journal?limit=x", "/api/journal?offset=1.5",
+    "/api/activity?limit=x", "/api/activity?offset=x",
+])
+def test_malformed_numeric_params_are_bad_requests(client, url):
+    r = client.get(url)
+    assert r.status_code == 400 and "whole number" in r.json["error"]
+
+
+def test_empty_numeric_param_uses_default(client):
+    assert client.get("/api/upcoming?days=").status_code == 200
+
+
 def test_errors_map_to_status_codes(client):
     assert client.get("/api/tasks/nothing-here").status_code == 404
     r = client.post("/api/tasks", json={"name": "x", "priority": 500})
