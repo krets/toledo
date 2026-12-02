@@ -226,10 +226,11 @@ def fmt_task_detail(d: dict) -> str:
     if d.get("tags"):
         inherited = d.get("inherited_tags") or []
         own = " ".join(f"#{t}" for t in d["tags"] if t not in inherited)
-        from_parent = f"(from parent: {' '.join('#' + t for t in inherited)})" if inherited else ""
-        lines.append(f"Tags:     {' '.join(x for x in (own, from_parent) if x)}")
+        from_above = f"(inherited: {' '.join('#' + t for t in inherited)})" if inherited else ""
+        lines.append(f"Tags:     {' '.join(x for x in (own, from_above) if x)}")
     if d.get("parent"):
-        lines.insert(2, f"Parent:   {d['parent']['name']}  (#{d['parent']['id']})")
+        path = " › ".join(f"{a['name']} (#{a['id']})" for a in d.get("ancestors") or [d["parent"]])
+        lines.insert(2, f"Parent:   {path}")
     if d.get("updated"):
         lines.append(f"Updated:  {d['updated'][:16].replace('T', ' ')}")
     if d["due"]:
@@ -239,10 +240,15 @@ def fmt_task_detail(d: dict) -> str:
 
     if d.get("subtasks"):
         lines.append("\n## Subtasks")
-        for s in d["subtasks"]:
-            mark = "✓" if s["state"] == "completed" else "○"
-            own = "".join(f" #{t}" for t in s.get("tags", []) if t not in s.get("inherited_tags", []))
-            lines.append(f"  {mark} {s['name']}{own}  (#{s['id']})")
+
+        def tree(subs, depth=1):
+            for s in subs:
+                mark = "✓" if s["state"] == "completed" else "○"
+                own = "".join(f" #{t}" for t in s.get("tags", []) if t not in s.get("inherited_tags", []))
+                due = f"  due:{'⚠ ' if s['overdue'] else ''}{s['due']}" if s["due"] and s["state"] == "active" else ""
+                lines.append(f"{'  ' * depth}{mark} {s['name']}{own}  (#{s['id']}){due}")
+                tree(s.get("subtasks") or [], depth + 1)
+        tree(d["subtasks"])
 
     if d.get("description", "").strip():
         lines.append("\n## Description")
@@ -322,12 +328,13 @@ def err(text: str) -> list[types.TextContent]:
 SERVER_INSTRUCTIONS = """\
 Toledo is the user's task manager. Tasks are addressed by '#id' (as shown in listings) or partial name, and projects by name.
 Every task tool also works on a subtask, addressed by its '#id' (or 'parent/child' by name).
+Subtasks nest to any depth: add_subtask takes any task or subtask as the parent.
 Priority is 1–99 and higher is more important (75 high, 50 medium, 25 low). Writes also accept the
 labels Ultra High, High, Med-High, Medium, Med-Low, Low and Very Low, in any case.
 Besides its one project, a task can carry any number of free-form tags (lowercase, shown as #tag),
 set with tag_task / untag_task and filtered with list_tasks. Tags are not priority labels.
-A subtask has its parent's tags and can carry more of its own; list_tasks with tags also lists a
-subtask that matches by its own tags, marked with its parent.
+A subtask has the tags of every task above it and can carry more of its own; list_tasks with tags
+also lists a subtask that matches by its own tags, marked with its parent.
 
 For more than one write, send them together in a single apply_changes call. Every \
 write result names the task it touched and warns when a partial name matched several \
@@ -504,7 +511,7 @@ async def list_tools() -> list[types.Tool]:
         ),
         types.Tool(
             name="delete_task",
-            description="Permanently delete a task and all its contents. Cannot be undone.",
+            description="Permanently delete a task and all its contents, including its subtasks at every level. Cannot be undone.",
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -544,9 +551,9 @@ async def list_tools() -> list[types.Tool]:
         types.Tool(
             name="reproject_task",
             description=(
-                "Move a task to a different project; its subtasks move with it. Every task has "
-                "exactly one project, so it cannot be cleared. Fails on a subtask (subtasks follow "
-                "their parent) or if the task is already in that project."
+                "Move a task to a different project; its subtasks, at every level, move with it. Every "
+                "task has exactly one project, so it cannot be cleared. Fails on a subtask (subtasks "
+                "follow their top-level task) or if the task is already in that project."
             ),
             inputSchema={
                 "type": "object",
@@ -561,8 +568,8 @@ async def list_tools() -> list[types.Tool]:
             name="tag_task",
             description=(
                 "Add tags to a task. Tags it already has are left alone; it fails only if it "
-                "already has all of them. A subtask can be tagged on its own; it also has its "
-                "parent's tags, which only change on the parent."
+                "already has all of them. A subtask can be tagged on its own; it also has the "
+                "tags of every task above it, which only change there."
             ),
             inputSchema={
                 "type": "object",
@@ -575,7 +582,7 @@ async def list_tools() -> list[types.Tool]:
             description=(
                 "Remove tags from a task. Tags it doesn't have are ignored; it fails only if it "
                 "has none of them. To remove every tag, list them all (get_task shows them). A "
-                "subtask's inherited tags can only be removed from its parent."
+                "subtask's inherited tags can only be removed from the task above it that has them."
             ),
             inputSchema={
                 "type": "object",
@@ -648,11 +655,11 @@ async def list_tools() -> list[types.Tool]:
         ),
         types.Tool(
             name="add_subtask",
-            description="Add a subtask to a task.",
+            description="Add a subtask to a task or to another subtask; subtasks nest to any depth.",
             inputSchema={
                 "type": "object",
                 "properties": {
-                    "task":     {"type": "string", "description": "Parent task ('#id' or partial name)"},
+                    "task":     {"type": "string", "description": "Parent: a task or subtask ('#id', or a partial name for a task)"},
                     "name":     {"type": "string"},
                     "priority": {"type": ["integer", "string"], "default": 50, "description": "1–99, higher = more important, or a label like High. Omitted or empty: 50"},
                     "due":      {"type": "string", "description": "YYYY-MM-DD. Omitted or empty: no due date; change it later with set_due on the subtask's #id"},
@@ -669,7 +676,7 @@ async def list_tools() -> list[types.Tool]:
             inputSchema={
                 "type": "object",
                 "properties": {
-                    "task":    {"type": "string", "description": "Parent task"},
+                    "task":    {"type": "string", "description": "Its parent task or subtask"},
                     "subtask": {"type": "string", "description": "Subtask '#id' or partial name"},
                 },
                 "required": ["task", "subtask"],
@@ -678,13 +685,14 @@ async def list_tools() -> list[types.Tool]:
         types.Tool(
             name="delete_subtask",
             description=(
-                "Permanently delete a subtask (active or completed). Cannot be undone. "
+                "Permanently delete a subtask (active or completed) and any subtasks under it. "
+                "Cannot be undone. "
                 "Fails if the name matches more than one subtask."
             ),
             inputSchema={
                 "type": "object",
                 "properties": {
-                    "task":    {"type": "string", "description": "Parent task"},
+                    "task":    {"type": "string", "description": "Its parent task or subtask"},
                     "subtask": {"type": "string", "description": "Subtask '#id' or partial name"},
                 },
                 "required": ["task", "subtask"],
@@ -692,7 +700,7 @@ async def list_tools() -> list[types.Tool]:
         ),
         types.Tool(
             name="search_tasks",
-            description="Search tasks by keyword across names, descriptions, and notes.",
+            description="Search tasks and subtasks by keyword across names, tags, descriptions, and notes.",
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -703,7 +711,7 @@ async def list_tools() -> list[types.Tool]:
         ),
         types.Tool(
             name="upcoming_tasks",
-            description="List active tasks with due dates within the next N days (includes overdue).",
+            description="List active tasks and subtasks with due dates within the next N days (includes overdue). A subtask is left out while a task above it is not active.",
             inputSchema={
                 "type": "object",
                 "properties": {

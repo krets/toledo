@@ -338,7 +338,8 @@ body.panel-resizing{cursor:col-resize;user-select:none}
 .panel-back{background:none;border:none;color:var(--accent-text);cursor:pointer;padding:4px;flex-shrink:0;font-size:20px;line-height:1;margin-top:1px}
 .panel-info{flex:1;min-width:0}
 .panel-info h2{font-size:16px;font-weight:600;word-break:break-word}
-.panel-crumb{background:none;border:none;padding:0;margin-bottom:4px;color:var(--muted);font:inherit;font-size:12px;cursor:pointer;text-align:left}
+.panel-crumbs{display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 6px;margin-bottom:4px;color:var(--muted);font-size:12px}
+.panel-crumb{background:none;border:none;padding:0;color:var(--muted);font:inherit;font-size:12px;cursor:pointer;text-align:left}
 .panel-crumb:hover{color:var(--text);text-decoration:underline}
 .panel-meta{display:flex;flex-wrap:wrap;gap:6px;margin-top:7px}
 .meta-pill{
@@ -435,6 +436,7 @@ a.ev-title:hover{text-decoration:underline}
 .sub-name{font-size:14px;flex:1;cursor:pointer}
 .sub-name:hover{text-decoration:underline}
 .sub-name.done{text-decoration:line-through;color:var(--muted)}
+.sub-kids{font-size:11px;color:var(--muted);white-space:nowrap}
 .sub-rename{background:none;border:none;color:var(--muted);cursor:pointer;font-size:13px;padding:3px 5px;border-radius:4px;opacity:0;transition:opacity .15s;line-height:1}
 .sub-item:hover .sub-rename{opacity:1}
 .sub-delete{background:none;border:none;color:var(--muted);cursor:pointer;font-size:13px;padding:3px 5px;border-radius:4px;opacity:0;transition:opacity .15s;line-height:1}
@@ -893,24 +895,19 @@ App.filteredTasks = function() {
     tasks = tasks.filter(t => App.projFilters.has(t.project));
   }
 
+  // Tag and due filters also look down each task's subtask tree: a subtask
+  // at any depth that matches gets its own card, unless a card above it is
+  // already shown.
+  const checks = [];
   if (App.tagFilters.size > 0) {
     const want = [...App.tagFilters];
-    const matches = t => App.tagMatchAll
+    checks.push(t => App.tagMatchAll
       ? want.every(g => t.tags.includes(g))
-      : want.some(g => t.tags.includes(g));
-    // A subtask that matches by its own tags gets its own card, unless its
-    // parent's card is already shown.
-    const subs = tasks.filter(t => !matches(t) && t.state !== 'archive').flatMap(t =>
-      [...t.subtasks.active, ...t.subtasks.completed]
-        .filter(s => matches(s) && (App.stateFilters.size === 0 || App.stateFilters.has(s.state)))
-        .map(s => ({ ...s, project: t.project, parent: { id: t.id, name: t.name },
-                     subtasks: { active: [], completed: [] } })));
-    tasks = [...tasks.filter(matches), ...subs];
+      : want.some(g => t.tags.includes(g)));
   }
-
   if (App.dueFilter !== 'any') {
     const today = new Date(); today.setHours(0,0,0,0);
-    tasks = tasks.filter(t => {
+    checks.push(t => {
       if (App.dueFilter === 'overdue') return t.overdue;
       if (!t.due) return false;
       const d = new Date(t.due + 'T00:00:00');
@@ -919,6 +916,26 @@ App.filteredTasks = function() {
       cutoff.setDate(cutoff.getDate() + parseInt(App.dueFilter));
       return d <= cutoff;
     });
+  }
+  if (checks.length) {
+    const matches = t => checks.every(f => f(t));
+    const stateOk = s => App.stateFilters.size === 0 || App.stateFilters.has(s.state);
+    // Due dates only count while everything above is still open.
+    const descend = t => t.state !== 'archive' && (App.dueFilter === 'any' || t.state === 'active');
+    const subs = [];
+    const visit = (node, root, chain) => {
+      if (!descend(node)) return;
+      for (const s of [...node.subtasks.active, ...node.subtasks.completed]) {
+        const ancestors = [...chain, { id: node.id, name: node.name }];
+        if (matches(s) && stateOk(s)) {
+          subs.push({ ...s, project: root.project, parent: ancestors[ancestors.length - 1], ancestors });
+        } else {
+          visit(s, root, ancestors);
+        }
+      }
+    };
+    tasks.filter(t => !matches(t)).forEach(t => visit(t, t, []));
+    tasks = [...tasks.filter(matches), ...subs];
   }
 
   if (App.priFilter !== 'any') {
@@ -2532,7 +2549,7 @@ App.renderPanel = function() {
   const tkProjColor = readableAccent(tkProjColorRaw, [36, 36, 36], 0);
   // A subtask's project is its parent's.
   metaPills += tk.parent
-    ? `<span class="meta-pill" style="cursor:default;border-color:${hexToRgba(tkProjColorRaw,.3)}" title="Set by the parent task">
+    ? `<span class="meta-pill" style="cursor:default;border-color:${hexToRgba(tkProjColorRaw,.3)}" title="Set by the top-level task">
     <span class="lbl">Project</span>
     <span class="val" style="color:${tkProjColor}">${esc(projName(tk.project))}</span>
   </span>`
@@ -2543,12 +2560,12 @@ App.renderPanel = function() {
     <svg viewBox="0 0 24 24"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>
   </button>`;
 
-  // Tags pill; a subtask also shows its parent's, muted
+  // Tags pill; a subtask also shows those of the tasks above it, muted
   const inherited = tk.inherited_tags || [];
   const ownTags = tk.tags.filter(g => !inherited.includes(g));
   const tagVal = tk.tags.length
     ? `<span class="val">${esc(hashTags(ownTags))}${inherited.length
-        ? `<span style="color:var(--muted)" title="From the parent task">${ownTags.length ? ' ' : ''}${esc(hashTags(inherited))}</span>` : ''}</span>`
+        ? `<span style="color:var(--muted)" title="From the tasks above it">${ownTags.length ? ' ' : ''}${esc(hashTags(inherited))}</span>` : ''}</span>`
     : `<span class="val" style="color:var(--muted)">none</span>`;
   metaPills += `<button class="meta-pill" onclick="App.openSheet('edit-tags')" title="Edit tags">
     <span class="lbl">Tags</span>${tagVal}
@@ -2567,8 +2584,11 @@ App.renderPanel = function() {
     </span>`;
   }
 
-  const crumb = tk.parent
-    ? `<button class="panel-crumb" onclick='App.openTask(${JSON.stringify('#' + tk.parent.id)})'>↑ ${esc(tk.parent.name)}</button>`
+  const above = tk.ancestors?.length ? tk.ancestors : (tk.parent ? [tk.parent] : []);
+  const crumb = above.length
+    ? `<div class="panel-crumbs">↑ ${above.map(a =>
+        `<button class="panel-crumb" onclick='App.openTask(${JSON.stringify('#' + a.id)})'>${esc(a.name)}</button>`
+      ).join(' › ')}</div>`
     : '';
   $('panel-info').innerHTML = `${crumb}<h2>${esc(tk.name)}</h2><div class="panel-meta">${metaPills}</div>`;
 
@@ -2606,7 +2626,11 @@ App.renderPanel = function() {
     <div class="psec-body"><div class="md">${descHtml}</div></div>
   </div>`;
 
-  // Subtasks
+  // Subtasks; each row notes the subtasks it has of its own
+  const subKids = s => {
+    const n = s.subtasks.active.length + s.subtasks.completed.length;
+    return n ? `<span class="sub-kids" title="Its own subtasks done">${s.subtasks.completed.length}/${n}</span>` : '';
+  };
   const allSubs = [
     ...tk.subtasks.active.map(s => ({ ...s, done: false })),
     ...tk.subtasks.completed.map(s => ({ ...s, done: true })),
@@ -2618,11 +2642,11 @@ App.renderPanel = function() {
           onclick='${s.done ? `App.undoSubtask(${JSON.stringify(s.ref)})` : `App.doneSubtask(${JSON.stringify(s.ref)})`}'
           title="${s.done ? 'Mark incomplete' : 'Mark done'}"></button>
         <span class="sub-name${s.done ? ' done' : ''}" onclick="App.openTask('#${s.id}')" title="Open subtask">${esc(s.name)}</span>
+        ${subKids(s)}
         <button class="sub-rename" onclick='App.openSubRename(${JSON.stringify(s.ref)},${JSON.stringify(s.name)})' title="Rename">✎</button>
         <button class="sub-delete" onclick='App.deleteSubtask(${JSON.stringify(s.ref)},${JSON.stringify(s.name)})' title="Delete">🗑</button>
       </div>`).join('');
-  // Subtasks don't nest.
-  if (!tk.parent) body += `<div class="psec">
+  body += `<div class="psec">
     <div class="psec-head">
       <span class="psec-title">Subtasks</span>
       <button class="psec-act" onclick="App.openSheet('add-subtask')">+ Add</button>
@@ -2754,7 +2778,13 @@ App.undoSubtask = async function(subRef) {
 };
 
 App.deleteSubtask = async function(subRef, subName) {
-  if (!App.task || !confirm(`Delete subtask "${subName}"? This cannot be undone.`)) return;
+  if (!App.task) return;
+  // Everything below it goes too.
+  const count = t => [...t.subtasks.active, ...t.subtasks.completed].reduce((n, c) => n + 1 + count(c), 0);
+  const sub = [...App.task.subtasks.active, ...App.task.subtasks.completed].find(s => s.ref === subRef);
+  const below = sub ? count(sub) : 0;
+  const also = below ? ` and the ${below} subtask${below == 1 ? '' : 's'} under it` : '';
+  if (!confirm(`Delete subtask "${subName}"${also}? This cannot be undone.`)) return;
   try {
     await api('DELETE', `/api/tasks/${encodeURIComponent(App.task.ref)}/sub/${encodeURIComponent(subRef)}`);
     App.task = await api('GET', '/api/tasks/' + encodeURIComponent(App.task.ref));
@@ -3113,7 +3143,7 @@ App.tagSheetBody = function() {
   const inherited = App.task?.inherited_tags || [];
   const current = tags.length
     ? tags.map(g => inherited.includes(g)
-        ? `<span class="tag-chip tag-suggest" title="From the parent task; edit it there">#${esc(g)}</span>`
+        ? `<span class="tag-chip tag-suggest" title="From a task above this one; edit it there">#${esc(g)}</span>`
         : `<button class="tag-chip" onclick='App.untagTask(${JSON.stringify(g)})' title="Remove">#${esc(g)}<span class="x">✕</span></button>`).join('')
     : `<span style="color:var(--muted);font-size:13px">No tags yet</span>`;
   const others = App.tags.filter(g => !tags.includes(g.tag));

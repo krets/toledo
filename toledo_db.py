@@ -52,7 +52,8 @@ CREATE TABLE IF NOT EXISTS projects (
     color TEXT NOT NULL DEFAULT ''
 );
 
--- Top-level tasks have parent_id NULL; subtasks point at their parent.
+-- Top-level tasks have parent_id NULL; subtasks point at their parent,
+-- which can itself be a subtask, to any depth.
 -- project holds a projects.code. It is not a foreign key so project codes
 -- can be rewritten in bulk, but every write resolves it against the registry.
 CREATE TABLE IF NOT EXISTS tasks (
@@ -71,7 +72,7 @@ CREATE TABLE IF NOT EXISTS tasks (
 CREATE INDEX IF NOT EXISTS tasks_state ON tasks(state);
 
 -- Free-form tags: a tag exists while some task has it. A subtask can have
--- its own and also shows its parent's.
+-- its own and also shows its ancestors'.
 CREATE TABLE IF NOT EXISTS task_tags (
     task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
     tag     TEXT NOT NULL,
@@ -509,21 +510,59 @@ def _base_dict(row) -> dict:
     }
 
 
-def _subtasks(conn, parent_ids: list[int]) -> dict[int, list[dict]]:
-    out: dict[int, list[dict]] = {pid: [] for pid in parent_ids}
-    if not parent_ids:
+def _subtasks(conn, parents: dict[int, list[str]]) -> dict[int, list[dict]]:
+    """Each parent's subtasks, each with its own 'subtasks' in turn, down to
+    any depth. parents maps a parent's id to its tags (inherited included),
+    which its subtasks inherit."""
+    out: dict[int, list[dict]] = {pid: [] for pid in parents}
+    if not parents:
         return out
-    marks = ",".join("?" * len(parent_ids))
+    ids = list(parents)
     rows = conn.execute(
-        f"SELECT * FROM tasks WHERE parent_id IN ({marks}) ORDER BY priority DESC, id",
-        parent_ids,
+        f"SELECT * FROM tasks WHERE parent_id IN ({','.join('?' * len(ids))}) ORDER BY priority DESC, id",
+        ids,
     ).fetchall()
-    tags = _tags(conn, [*parent_ids, *(r["id"] for r in rows)])
+    own = _tags(conn, [r["id"] for r in rows])
+    subs = []
     for r in rows:
         d = _base_dict(r)
-        _set_tags(d, tags[r["id"]], tags[r["parent_id"]])
+        _set_tags(d, own[r["id"]], parents[r["parent_id"]])
         out[r["parent_id"]].append(d)
+        subs.append(d)
+    deeper = _subtasks(conn, {d["id"]: d["tags"] for d in subs})
+    for d in subs:
+        d["subtasks"] = deeper[d["id"]]
     return out
+
+
+def _ancestors(conn, task_ids) -> dict[int, list]:
+    """Each task's ancestor rows, top-level task first; a top-level task
+    has none."""
+    ids = sorted(set(task_ids))
+    out: dict[int, list] = {tid: [] for tid in ids}
+    if not ids:
+        return out
+    for r in conn.execute(
+        "WITH RECURSIVE up(task_id, anc_id, depth) AS ("
+        f" SELECT id, parent_id, 1 FROM tasks WHERE id IN ({','.join('?' * len(ids))})"
+        "   AND parent_id IS NOT NULL"
+        " UNION ALL"
+        " SELECT up.task_id, t.parent_id, up.depth + 1 FROM up JOIN tasks t ON t.id = up.anc_id"
+        "   WHERE t.parent_id IS NOT NULL)"
+        " SELECT up.task_id, t.* FROM up JOIN tasks t ON t.id = up.anc_id"
+        " ORDER BY up.task_id, up.depth DESC", ids,
+    ):
+        out[r["task_id"]].append(r)
+    return out
+
+
+def _descendant_ids(conn, task_id: int) -> list[int]:
+    """Every task below task_id, at any depth."""
+    return [r[0] for r in conn.execute(
+        "WITH RECURSIVE down(id) AS (SELECT id FROM tasks WHERE parent_id = ?"
+        " UNION ALL SELECT t.id FROM tasks t JOIN down ON t.parent_id = down.id)"
+        " SELECT id FROM down", (task_id,),
+    )]
 
 
 def _tags(conn, task_ids) -> dict[int, list[str]]:
@@ -538,35 +577,31 @@ def _tags(conn, task_ids) -> dict[int, list[str]]:
     return out
 
 
-def _set_tags(d: dict, own: list[str], parent: list[str] | None = None) -> None:
-    """d's tags: its own plus, for a subtask, its parent's, which are also
-    listed in inherited_tags."""
-    inherited = [t for t in parent or [] if t not in own]
+def _set_tags(d: dict, own: list[str], above: list[str] | None = None) -> None:
+    """d's tags: its own plus, for a subtask, its ancestors' (above), which
+    are also listed in inherited_tags."""
+    inherited = sorted({t for t in above or [] if t not in own})
     d["tags"] = sorted([*own, *inherited])
     if d["parent_id"]:
         d["inherited_tags"] = inherited
 
 
 def _dicts(conn, rows) -> list[dict]:
-    """Task dicts with their tags and subtasks, and a subtask's parent
-    (id, name). A subtask's tags include its parent's."""
+    """Task dicts with their tags and subtask tree, and for a subtask its
+    parent and its ancestors (id, name; top-level task first). A
+    subtask's tags include its ancestors'."""
     tasks = [_base_dict(r) for r in rows]
-    tags = _tags(conn, [i for t in tasks for i in (t["id"], t["parent_id"]) if i])
+    chains = _ancestors(conn, [t["id"] for t in tasks if t["parent_id"]])
+    tags = _tags(conn, [t["id"] for t in tasks] + [a["id"] for c in chains.values() for a in c])
     for t in tasks:
-        _set_tags(t, tags[t["id"]], tags[t["parent_id"]] if t["parent_id"] else None)
-    subs = _subtasks(conn, [t["id"] for t in tasks])
-    parent_ids = sorted({t["parent_id"] for t in tasks if t["parent_id"]})
-    parents = {
-        r["id"]: {"id": r["id"], "name": r["name"]}
-        for r in conn.execute(
-            f"SELECT id, name FROM tasks WHERE id IN ({','.join('?' * len(parent_ids))})",
-            parent_ids,
-        )
-    } if parent_ids else {}
+        chain = chains.get(t["id"], [])
+        _set_tags(t, tags[t["id"]], [g for a in chain for g in tags[a["id"]]] if t["parent_id"] else None)
+        if chain:
+            t["ancestors"] = [{"id": a["id"], "name": a["name"]} for a in chain]
+            t["parent"] = t["ancestors"][-1]
+    subs = _subtasks(conn, {t["id"]: t["tags"] for t in tasks})
     for t in tasks:
         t["subtasks"] = subs[t["id"]]
-        if t["parent_id"]:
-            t["parent"] = parents.get(t["parent_id"])
     return tasks
 
 
@@ -673,14 +708,6 @@ def _resolve(conn, ref: str):
     return row
 
 
-def _resolve_parent(conn, ref: str):
-    """_resolve for a ref that must name a top-level task: a subtask's parent."""
-    row = _resolve(conn, ref)
-    if row["parent_id"]:
-        raise ToledoError(f"#{row['id']} is a subtask; subtasks can't have subtasks")
-    return row
-
-
 def _reject_subtask(row, why: str) -> None:
     if row["parent_id"]:
         raise ToledoError(f"#{row['id']} is a subtask; {why}")
@@ -744,8 +771,8 @@ def list_tasks(states=None, project: str | None = None, tags=None,
                match_all: bool = False) -> list[dict]:
     """Top-level tasks in states, optionally only those in project and
     those with any of tags (every one of them, with match_all). With tags,
-    a subtask whose own tags make it match is listed too, unless its parent
-    already is or is archived."""
+    a subtask (at any depth) whose own tags make it match is listed too,
+    unless one of its ancestors already is or its top-level task is archived."""
     states = list(states or STATES)
     marks = ",".join("?" * len(states))
     sql = f"SELECT * FROM tasks WHERE parent_id IS NULL AND state IN ({marks})"
@@ -769,18 +796,21 @@ def list_tasks(states=None, project: str | None = None, tags=None,
 
 def _with_tagged_subtasks(conn, tasks: list[dict], states, project, tags, match_all) -> list[dict]:
     """tasks plus the subtasks list_tasks matches by their own tags."""
-    listed = {t["id"] for t in tasks}
     rows = conn.execute(
-        "SELECT s.*, p.state AS parent_state FROM tasks s JOIN tasks p ON p.id = s.parent_id "
-        f"WHERE s.id IN (SELECT task_id FROM task_tags WHERE tag IN ({','.join('?' * len(tags))}))",
+        "SELECT * FROM tasks WHERE parent_id IS NOT NULL "
+        f"AND id IN (SELECT task_id FROM task_tags WHERE tag IN ({','.join('?' * len(tags))}))",
         tags,
     ).fetchall()
-    rows = [r for r in rows
-            if r["parent_id"] not in listed and (not project or r["project"] == project)
-            and r["parent_state"] != "archive" and r["state"] in states]
+    rows = [r for r in rows if (not project or r["project"] == project) and r["state"] in states]
     want = set(tags)
     subs = [d for d in _dicts(conn, rows)
             if (want <= set(d["tags"]) if match_all else want & set(d["tags"]))]
+    chains = _ancestors(conn, [d["id"] for d in subs])
+    # A subtask is covered by its nearest listed ancestor's card.
+    shown = {t["id"] for t in tasks} | {d["id"] for d in subs}
+    subs = [d for d in subs
+            if chains[d["id"]][0]["state"] != "archive"
+            and not any(a["id"] in shown for a in chains[d["id"]])]
     if not subs:
         return tasks
     order = {s: i for i, s in enumerate(STATES)}
@@ -791,16 +821,19 @@ def upcoming(days: int = 7) -> list[dict]:
     cutoff = (datetime.now() + timedelta(days=days)).strftime("%Y-%m-%d")
     with connect() as c:
         rows = c.execute(
-            "SELECT * FROM tasks WHERE parent_id IS NULL AND state = 'active' "
+            "SELECT * FROM tasks WHERE state = 'active' "
             "AND due IS NOT NULL AND due <= ? ORDER BY due, priority DESC",
             (cutoff,),
         ).fetchall()
-        return _dicts(c, rows)
+        # A subtask counts by its own due date, while everything above it is open.
+        chains = _ancestors(c, [r["id"] for r in rows if r["parent_id"]])
+        return _dicts(c, [r for r in rows
+                          if all(a["state"] == "active" for a in chains.get(r["id"], []))])
 
 
 def search(query: str) -> list[dict]:
-    """Tasks whose name, tags, description, or notes contain query.
-    Each result carries 'hits': which of name/tags/description/notes matched."""
+    """Tasks and subtasks whose name, tags, description, or notes contain
+    query. Each result carries 'hits': which of name/tags/description/notes matched."""
     q = (query or "").strip().lower()
     if not q:
         return []
@@ -808,7 +841,7 @@ def search(query: str) -> list[dict]:
     like = f"%{q}%"
     with connect() as c:
         rows = c.execute(
-            f"SELECT * FROM tasks WHERE parent_id IS NULL ORDER BY {_STATE_ORDER}, priority DESC, id"
+            f"SELECT * FROM tasks ORDER BY {_STATE_ORDER}, priority DESC, id"
         ).fetchall()
         noted = {
             r["task_id"] for r in c.execute(
@@ -901,8 +934,9 @@ def _activity_filter(c, since, until, scope, task, action, project, source) -> t
         sql += " AND (" + " OR ".join(clauses) + ")"
     if task:
         tid = _resolve(c, task)["id"]
-        sql += " AND (a.task_id = ? OR t.parent_id = ?)"
-        params += [tid, tid]
+        sql += (" AND a.task_id IN (WITH RECURSIVE down(id) AS (SELECT ? UNION ALL"
+                " SELECT s.id FROM tasks s JOIN down ON s.parent_id = down.id) SELECT id FROM down)")
+        params.append(tid)
     if project:
         code = _project_code(c, project)
         sql += (" AND (t.project = ? OR (a.task_id IS NULL AND json_extract(a.data, '$.project') = ?)"
@@ -1025,7 +1059,7 @@ def move_task(ref: str, state: str, source: str | None = None) -> dict:
     with connect() as c:
         row = _resolve(c, ref)
         if state == "archive":
-            _reject_subtask(row, "archive its parent instead")
+            _reject_subtask(row, "archive its top-level task instead")
         if row["state"] != state:
             _touch(c, row["id"], state=state)
             _log_task(c, row["id"], "state_changed", from_state=row["state"], to_state=state, source=source)
@@ -1047,11 +1081,12 @@ def cancel_recurrence(ref: str, source: str | None = None) -> dict:
 
 
 def _snapshot_history(conn, task_id: int) -> None:
-    """Stamp name onto a task's (and its subtasks') events that predate
-    snapshots, before a delete leaves them without a task_id."""
+    """Stamp name onto the events of a task and everything below it that
+    predate snapshots, before a delete leaves them without a task_id."""
+    ids = [task_id, *_descendant_ids(conn, task_id)]
     for t in conn.execute(
         "SELECT t.id, t.name, p.name AS parent FROM tasks t "
-        "LEFT JOIN tasks p ON p.id = t.parent_id WHERE t.id = ? OR t.parent_id = ?", (task_id, task_id)
+        f"LEFT JOIN tasks p ON p.id = t.parent_id WHERE t.id IN ({','.join('?' * len(ids))})", ids
     ).fetchall():
         conn.execute(
             "UPDATE activity SET data = json_set(data, '$.name', ?) "
@@ -1069,7 +1104,7 @@ def delete_task(ref: str, source: str | None = None) -> dict:
     with connect() as c:
         row = _resolve(c, ref)
         d = _dicts(c, [row])[0]
-        subtasks = c.execute("SELECT count(*) FROM tasks WHERE parent_id = ?", (row["id"],)).fetchone()[0]
+        subtasks = len(_descendant_ids(c, row["id"]))
         # Logged first: the delete then clears task_id on this and every
         # earlier event, leaving the snapshot to say which task it was.
         _log_task(c, row["id"], "deleted", project=row["project"], state=row["state"],
@@ -1116,12 +1151,14 @@ def set_project(ref: str, project: str, source: str | None = None) -> dict:
     with connect() as c:
         project = _project_code(c, project)
         row = _resolve(c, ref)
-        _reject_subtask(row, "subtasks inherit the parent's project")
+        _reject_subtask(row, "subtasks have their top-level task's project")
         if row["project"] == project:
             raise ToledoError(f"Task is already in project {_project_name(c, project)}")
         _touch(c, row["id"], project=project)
         _log_task(c, row["id"], "reprojected", old_project=row["project"], new_project=project, source=source)
-        for sub in c.execute("SELECT id, project FROM tasks WHERE parent_id = ?", (row["id"],)).fetchall():
+        below = _descendant_ids(c, row["id"])
+        for sub in c.execute(f"SELECT id, project FROM tasks WHERE id IN ({','.join('?' * len(below))})",
+                             below).fetchall():
             _touch(c, sub["id"], project=project)
             _log_task(c, sub["id"], "reprojected", old_project=sub["project"], new_project=project,
                       source=source)
@@ -1139,7 +1176,7 @@ def tag_task(ref: str, tags, source: str | None = None) -> dict:
         added = [t for t in tags if t not in have]
         if not added:
             raise ToledoError(f"Task already has {_tag_list(tags)}"
-                              + (" (a subtask has its parent's tags)" if row["parent_id"] else ""))
+                              + (" (a subtask has the tags of the tasks above it)" if row["parent_id"] else ""))
         c.executemany("INSERT INTO task_tags (task_id, tag) VALUES (?, ?)", [(row["id"], t) for t in added])
         _log_task(c, row["id"], "tagged", tags=added, source=source)
         return _dicts(c, [c.execute("SELECT * FROM tasks WHERE id = ?", (row["id"],)).fetchone()])[0]
@@ -1158,8 +1195,12 @@ def untag_task(ref: str, tags, source: str | None = None) -> dict:
         if not removed:
             inherited = [t for t in tags if t in d.get("inherited_tags", [])]
             if inherited:
-                raise ToledoError(f"{_tag_list(inherited)} comes from the parent "
-                                  f"#{row['parent_id']}; untag the parent instead")
+                chain = _ancestors(c, [row["id"]])[row["id"]]
+                owners = _tags(c, [a["id"] for a in chain])
+                from_ = [f"#{a['id']} {a['name']}" for a in reversed(chain)
+                         if set(inherited) & set(owners[a["id"]])]
+                raise ToledoError(f"{_tag_list(inherited)} comes from {', '.join(from_)}; "
+                                  "untag it there instead")
             raise ToledoError(f"Task doesn't have {_tag_list(tags)}")
         c.executemany("DELETE FROM task_tags WHERE task_id = ? AND tag = ?", [(row["id"], t) for t in removed])
         _log_task(c, row["id"], "untagged", tags=removed, source=source)
@@ -1260,7 +1301,7 @@ def add_subtask(ref: str, name: str, priority: int | str | None = None, due: str
         validate_date(due)
     ts = now_iso()
     with connect() as c:
-        parent = _resolve_parent(c, ref)
+        parent = _resolve(c, ref)
         cur = c.execute(
             "INSERT INTO tasks (parent_id, name, state, priority, project, due, "
             "description, created_at, updated_at) VALUES (?, ?, 'active', ?, ?, ?, ?, ?, ?)",
@@ -1282,7 +1323,7 @@ def set_subtask_state(ref: str, sub_ref: str, state: str, source: str | None = N
         raise ToledoError(f"state must be one of {SUBTASK_STATES}")
     other = "active" if state == "completed" else "completed"
     with connect() as c:
-        parent = _resolve_parent(c, ref)
+        parent = _resolve(c, ref)
         sub = _resolve_subtask(c, parent["id"], sub_ref, [other], first=first_match)
         _touch(c, sub["id"], state=state)
         _log_task(c, sub["id"], "state_changed", from_state=other, to_state=state, source=source)
@@ -1296,7 +1337,7 @@ def rename_subtask(ref: str, sub_ref: str, name: str, source: str | None = None)
     if not name:
         raise ToledoError("name is required")
     with connect() as c:
-        parent = _resolve_parent(c, ref)
+        parent = _resolve(c, ref)
         sub = _resolve_subtask(c, parent["id"], sub_ref)
         _touch(c, sub["id"], name=name)
         _log_task(c, sub["id"], "renamed", old=sub["name"], new=name, source=source)
@@ -1307,9 +1348,10 @@ def rename_subtask(ref: str, sub_ref: str, name: str, source: str | None = None)
 
 def delete_subtask(ref: str, sub_ref: str, source: str | None = None) -> dict:
     with connect() as c:
-        parent = _resolve_parent(c, ref)
+        parent = _resolve(c, ref)
         sub = _resolve_subtask(c, parent["id"], sub_ref)
-        _log_task(c, sub["id"], "deleted", state=sub["state"], source=source)
+        _log_task(c, sub["id"], "deleted", state=sub["state"],
+                  subtasks=len(_descendant_ids(c, sub["id"])) or None, source=source)
         _snapshot_history(c, sub["id"])
         c.execute("DELETE FROM tasks WHERE id = ?", (sub["id"],))
         _log_task(c, parent["id"], "subtask_deleted", subtask=sub["name"], subtask_id=sub["id"],
@@ -1845,7 +1887,7 @@ def set_context(ref: str | None, source: str | None = None) -> str | None:
                 _log_context(c, "context_cleared", old_id, source=source)
             return None
         row = _resolve(c, ref)
-        _reject_subtask(row, "set the context to its parent instead")
+        _reject_subtask(row, "set the context to its top-level task instead")
         c.execute("INSERT OR REPLACE INTO meta VALUES ('context', ?)", (str(row["id"]),))
         if row["id"] != old_id:
             _log_context(c, "context_set", row["id"], source=source)

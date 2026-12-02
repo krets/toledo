@@ -60,6 +60,20 @@ def _stamp(text: str) -> str:
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
+def _subtasks_to_dict(subs: list[dict]) -> dict:
+    """A subtask tree, split by state at each level."""
+    out = {"active": [], "completed": []}
+    for s in subs:
+        out[s["state"]].append({
+            "id": s["id"], "ref": f"#{s['id']}", "name": s["name"], "priority": s["priority"],
+            "due": s["due"], "state": s["state"], "overdue": s["overdue"],
+            "recurrence": s["recurrence"], "updated": s["updated"],
+            "tags": s["tags"], "inherited_tags": s["inherited_tags"],
+            "subtasks": _subtasks_to_dict(s.get("subtasks", [])),
+        })
+    return out
+
+
 def task_to_dict(d: dict) -> dict:
     """Store task dict → the shape the PWA expects."""
     parent = d.get("parent")
@@ -78,15 +92,9 @@ def task_to_dict(d: dict) -> dict:
         "recurrence": d["recurrence"],
         "overdue":    d["overdue"],
         "updated":    d["updated"],
-        "subtasks":   {"active": [], "completed": []},
+        "ancestors":  d.get("ancestors", []),
+        "subtasks":   _subtasks_to_dict(d.get("subtasks", [])),
     }
-    for s in d.get("subtasks", []):
-        result["subtasks"][s["state"]].append({
-            "id": s["id"], "ref": f"#{s['id']}", "name": s["name"], "priority": s["priority"],
-            "due": s["due"], "state": s["state"], "overdue": s["overdue"],
-            "recurrence": s["recurrence"], "updated": s["updated"],
-            "tags": s["tags"], "inherited_tags": s["inherited_tags"],
-        })
     if "description" in d:
         result["description"] = d["description"]
         result["notes"]       = d["notes"]
@@ -945,7 +953,7 @@ CHATTABLE_TOOLS = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "task": {"type": "string", "description": "Parent task #id or name"},
+                    "task": {"type": "string", "description": "Parent task or subtask #id, or a task name"},
                     "name": {"type": "string", "description": "Subtask name"},
                     "priority": {"type": ["integer", "string"], "default": 50, "description": "1-99, higher = more important, or a label like High"},
                     "due": {"type": "string", "description": "YYYY-MM-DD"}
@@ -962,7 +970,7 @@ CHATTABLE_TOOLS = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "task": {"type": "string", "description": "Parent task #id or name"},
+                    "task": {"type": "string", "description": "Parent task or subtask #id, or a task name"},
                     "subtask": {"type": "string", "description": "Subtask #id or name"}
                 },
                 "required": ["task", "subtask"]
@@ -977,7 +985,7 @@ CHATTABLE_TOOLS = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "task": {"type": "string", "description": "Parent task #id or name"},
+                    "task": {"type": "string", "description": "Parent task or subtask #id, or a task name"},
                     "subtask": {"type": "string", "description": "Subtask #id or name"}
                 },
                 "required": ["task", "subtask"]
@@ -988,7 +996,7 @@ CHATTABLE_TOOLS = [
         "type": "function",
         "function": {
             "name": "tag_task",
-            "description": "Add free-form tags to a task or subtask (a subtask also has its parent's tags)",
+            "description": "Add free-form tags to a task or subtask (a subtask also has the tags of every task above it)",
             "parameters": {
                 "type": "object",
                 "properties": {
