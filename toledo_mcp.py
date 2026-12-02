@@ -174,9 +174,10 @@ def fmt_task_line(d: dict) -> str:
         subs  = f"  [{done}/{total} subtasks]"
     upd = f"  upd:{d['updated'][:16].replace('T', ' ')}" if d.get("updated") else ""
     tags = "".join(f" #{t}" for t in d.get("tags") or [])
+    parent = f", subtask of #{d['parent']['id']} {d['parent']['name']}" if d.get("parent") else ""
     return (
         f"[{d['pri_label']:10s}] [{d['project_name']:12s}] {d['name']}{tags}"
-        f"  (#{d['id']}){due}{rec}{subs}{upd}"
+        f"  (#{d['id']}{parent}){due}{rec}{subs}{upd}"
     )
 
 
@@ -223,7 +224,10 @@ def fmt_task_detail(d: dict) -> str:
         f"Project:  {d['project_name']}",
     ]
     if d.get("tags"):
-        lines.append(f"Tags:     {' '.join('#' + t for t in d['tags'])}")
+        inherited = d.get("inherited_tags") or []
+        own = " ".join(f"#{t}" for t in d["tags"] if t not in inherited)
+        from_parent = f"(from parent: {' '.join('#' + t for t in inherited)})" if inherited else ""
+        lines.append(f"Tags:     {' '.join(x for x in (own, from_parent) if x)}")
     if d.get("parent"):
         lines.insert(2, f"Parent:   {d['parent']['name']}  (#{d['parent']['id']})")
     if d.get("updated"):
@@ -237,7 +241,8 @@ def fmt_task_detail(d: dict) -> str:
         lines.append("\n## Subtasks")
         for s in d["subtasks"]:
             mark = "✓" if s["state"] == "completed" else "○"
-            lines.append(f"  {mark} {s['name']}  (#{s['id']})")
+            own = "".join(f" #{t}" for t in s.get("tags", []) if t not in s.get("inherited_tags", []))
+            lines.append(f"  {mark} {s['name']}{own}  (#{s['id']})")
 
     if d.get("description", "").strip():
         lines.append("\n## Description")
@@ -321,6 +326,8 @@ Priority is 1–99 and higher is more important (75 high, 50 medium, 25 low). Wr
 labels Ultra High, High, Med-High, Medium, Med-Low, Low and Very Low, in any case.
 Besides its one project, a task can carry any number of free-form tags (lowercase, shown as #tag),
 set with tag_task / untag_task and filtered with list_tasks. Tags are not priority labels.
+A subtask has its parent's tags and can carry more of its own; list_tasks with tags also lists a
+subtask that matches by its own tags, marked with its parent.
 
 For more than one write, send them together in a single apply_changes call. Every \
 write result names the task it touched and warns when a partial name matched several \
@@ -554,7 +561,8 @@ async def list_tools() -> list[types.Tool]:
             name="tag_task",
             description=(
                 "Add tags to a task. Tags it already has are left alone; it fails only if it "
-                "already has all of them. Subtasks share their parent's tags, so tag the parent."
+                "already has all of them. A subtask can be tagged on its own; it also has its "
+                "parent's tags, which only change on the parent."
             ),
             inputSchema={
                 "type": "object",
@@ -566,7 +574,8 @@ async def list_tools() -> list[types.Tool]:
             name="untag_task",
             description=(
                 "Remove tags from a task. Tags it doesn't have are ignored; it fails only if it "
-                "has none of them. To remove every tag, list them all (get_task shows them)."
+                "has none of them. To remove every tag, list them all (get_task shows them). A "
+                "subtask's inherited tags can only be removed from its parent."
             ),
             inputSchema={
                 "type": "object",

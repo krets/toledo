@@ -70,8 +70,8 @@ CREATE TABLE IF NOT EXISTS tasks (
 );
 CREATE INDEX IF NOT EXISTS tasks_state ON tasks(state);
 
--- Free-form tags on top-level tasks: a tag exists while some task has it.
--- Subtasks carry none of their own and show their parent's.
+-- Free-form tags: a tag exists while some task has it. A subtask can have
+-- its own and also shows its parent's.
 CREATE TABLE IF NOT EXISTS task_tags (
     task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
     tag     TEXT NOT NULL,
@@ -518,8 +518,11 @@ def _subtasks(conn, parent_ids: list[int]) -> dict[int, list[dict]]:
         f"SELECT * FROM tasks WHERE parent_id IN ({marks}) ORDER BY priority DESC, id",
         parent_ids,
     ).fetchall()
+    tags = _tags(conn, [*parent_ids, *(r["id"] for r in rows)])
     for r in rows:
-        out[r["parent_id"]].append(_base_dict(r))
+        d = _base_dict(r)
+        _set_tags(d, tags[r["id"]], tags[r["parent_id"]])
+        out[r["parent_id"]].append(d)
     return out
 
 
@@ -535,13 +538,22 @@ def _tags(conn, task_ids) -> dict[int, list[str]]:
     return out
 
 
+def _set_tags(d: dict, own: list[str], parent: list[str] | None = None) -> None:
+    """d's tags: its own plus, for a subtask, its parent's, which are also
+    listed in inherited_tags."""
+    inherited = [t for t in parent or [] if t not in own]
+    d["tags"] = sorted([*own, *inherited])
+    if d["parent_id"]:
+        d["inherited_tags"] = inherited
+
+
 def _dicts(conn, rows) -> list[dict]:
     """Task dicts with their tags and subtasks, and a subtask's parent
-    (id, name). A subtask's tags are its parent's."""
+    (id, name). A subtask's tags include its parent's."""
     tasks = [_base_dict(r) for r in rows]
-    tags = _tags(conn, [t["parent_id"] or t["id"] for t in tasks])
+    tags = _tags(conn, [i for t in tasks for i in (t["id"], t["parent_id"]) if i])
     for t in tasks:
-        t["tags"] = tags[t["parent_id"] or t["id"]]
+        _set_tags(t, tags[t["id"]], tags[t["parent_id"]] if t["parent_id"] else None)
     subs = _subtasks(conn, [t["id"] for t in tasks])
     parent_ids = sorted({t["parent_id"] for t in tasks if t["parent_id"]})
     parents = {
@@ -731,7 +743,9 @@ def _resolve_subtask(conn, parent_id: int, ref: str, states=SUBTASK_STATES, firs
 def list_tasks(states=None, project: str | None = None, tags=None,
                match_all: bool = False) -> list[dict]:
     """Top-level tasks in states, optionally only those in project and
-    those with any of tags (every one of them, with match_all)."""
+    those with any of tags (every one of them, with match_all). With tags,
+    a subtask whose own tags make it match is listed too, unless its parent
+    already is or is archived."""
     states = list(states or STATES)
     marks = ",".join("?" * len(states))
     sql = f"SELECT * FROM tasks WHERE parent_id IS NULL AND state IN ({marks})"
@@ -739,14 +753,38 @@ def list_tasks(states=None, project: str | None = None, tags=None,
     tags = parse_tags(tags)
     with connect() as c:
         if project:
+            project = _project_code(c, project)
             sql += " AND project = ?"
-            params.append(_project_code(c, project))
+            params.append(project)
         if tags:
             sql += (f" AND id IN (SELECT task_id FROM task_tags WHERE tag IN ({','.join('?' * len(tags))})"
                     " GROUP BY task_id HAVING COUNT(*) >= ?)")
             params += [*tags, len(tags) if match_all else 1]
         sql += f" ORDER BY {_STATE_ORDER}, priority DESC, id"
-        return _dicts(c, c.execute(sql, params).fetchall())
+        tasks = _dicts(c, c.execute(sql, params).fetchall())
+        if tags:
+            tasks = _with_tagged_subtasks(c, tasks, states, project, tags, match_all)
+        return tasks
+
+
+def _with_tagged_subtasks(conn, tasks: list[dict], states, project, tags, match_all) -> list[dict]:
+    """tasks plus the subtasks list_tasks matches by their own tags."""
+    listed = {t["id"] for t in tasks}
+    rows = conn.execute(
+        "SELECT s.*, p.state AS parent_state FROM tasks s JOIN tasks p ON p.id = s.parent_id "
+        f"WHERE s.id IN (SELECT task_id FROM task_tags WHERE tag IN ({','.join('?' * len(tags))}))",
+        tags,
+    ).fetchall()
+    rows = [r for r in rows
+            if r["parent_id"] not in listed and (not project or r["project"] == project)
+            and r["parent_state"] != "archive" and r["state"] in states]
+    want = set(tags)
+    subs = [d for d in _dicts(conn, rows)
+            if (want <= set(d["tags"]) if match_all else want & set(d["tags"]))]
+    if not subs:
+        return tasks
+    order = {s: i for i, s in enumerate(STATES)}
+    return sorted(tasks + subs, key=lambda d: (order.get(d["state"], 9), -d["priority"], d["id"]))
 
 
 def upcoming(days: int = 7) -> list[dict]:
@@ -1097,11 +1135,11 @@ def tag_task(ref: str, tags, source: str | None = None) -> dict:
         raise ToledoError("at least one tag is required")
     with connect() as c:
         row = _resolve(c, ref)
-        _reject_subtask(row, "subtasks share the parent's tags")
-        have = set(_tags(c, [row["id"]])[row["id"]])
+        have = set(_dicts(c, [row])[0]["tags"])
         added = [t for t in tags if t not in have]
         if not added:
-            raise ToledoError(f"Task already has {_tag_list(tags)}")
+            raise ToledoError(f"Task already has {_tag_list(tags)}"
+                              + (" (a subtask has its parent's tags)" if row["parent_id"] else ""))
         c.executemany("INSERT INTO task_tags (task_id, tag) VALUES (?, ?)", [(row["id"], t) for t in added])
         _log_task(c, row["id"], "tagged", tags=added, source=source)
         return _dicts(c, [c.execute("SELECT * FROM tasks WHERE id = ?", (row["id"],)).fetchone()])[0]
@@ -1114,10 +1152,14 @@ def untag_task(ref: str, tags, source: str | None = None) -> dict:
         raise ToledoError("at least one tag is required")
     with connect() as c:
         row = _resolve(c, ref)
-        _reject_subtask(row, "subtasks share the parent's tags")
-        have = set(_tags(c, [row["id"]])[row["id"]])
+        d = _dicts(c, [row])[0]
+        have = set(d["tags"]) - set(d.get("inherited_tags", []))
         removed = [t for t in tags if t in have]
         if not removed:
+            inherited = [t for t in tags if t in d.get("inherited_tags", [])]
+            if inherited:
+                raise ToledoError(f"{_tag_list(inherited)} comes from the parent "
+                                  f"#{row['parent_id']}; untag the parent instead")
             raise ToledoError(f"Task doesn't have {_tag_list(tags)}")
         c.executemany("DELETE FROM task_tags WHERE task_id = ? AND tag = ?", [(row["id"], t) for t in removed])
         _log_task(c, row["id"], "untagged", tags=removed, source=source)

@@ -72,6 +72,7 @@ def task_to_dict(d: dict) -> dict:
         "priority":   d["priority"],
         "project":    d["project"],
         "tags":       d.get("tags", []),
+        "inherited_tags": d.get("inherited_tags", []),
         "name":       d["name"],
         "due":        d["due"],
         "recurrence": d["recurrence"],
@@ -82,7 +83,9 @@ def task_to_dict(d: dict) -> dict:
     for s in d.get("subtasks", []):
         result["subtasks"][s["state"]].append({
             "id": s["id"], "ref": f"#{s['id']}", "name": s["name"], "priority": s["priority"],
-            "due": s["due"],
+            "due": s["due"], "state": s["state"], "overdue": s["overdue"],
+            "recurrence": s["recurrence"], "updated": s["updated"],
+            "tags": s["tags"], "inherited_tags": s["inherited_tags"],
         })
     if "description" in d:
         result["description"] = d["description"]
@@ -985,7 +988,7 @@ CHATTABLE_TOOLS = [
         "type": "function",
         "function": {
             "name": "tag_task",
-            "description": "Add free-form tags to a task (subtasks share their parent's tags)",
+            "description": "Add free-form tags to a task or subtask (a subtask also has its parent's tags)",
             "parameters": {
                 "type": "object",
                 "properties": {
