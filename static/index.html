@@ -100,11 +100,24 @@ body{background:var(--bg);color:var(--text);font-family:-apple-system,BlinkMacSy
 #update-bar.show{display:flex}
 #offline-bar{
   position:fixed;bottom:calc(env(safe-area-inset-bottom,0) + 24px);left:50%;transform:translateX(-50%);z-index:450;
-  display:none;white-space:nowrap;pointer-events:none;
+  display:none;white-space:nowrap;cursor:pointer;border:none;font:inherit;
   background:#333;color:#ddd;padding:6px 14px;border-radius:16px;font-size:12px;
   box-shadow:0 4px 16px rgba(0,0,0,.45);
 }
 #offline-bar.show{display:block}
+#offline-bar.warn{background:#8a5a00;color:#fff}
+.sync-sec{display:flex;flex-direction:column;gap:8px;padding:12px 14px}
+.sync-rej{border:1px solid #8a5a00;background:rgba(240,165,0,.08);border-radius:8px;padding:10px 12px}
+.sync-rej-what{font-weight:600;margin-bottom:4px}
+.sync-rej-why{font-size:13px;color:var(--muted);margin-bottom:8px;overflow-wrap:anywhere}
+.sync-rej-acts{display:flex;gap:8px}
+.sync-rej-acts .btn{padding:6px 12px;flex:0 0 auto}
+.sync-wait{font-size:12px;color:var(--muted)}
+.sync-intro{font-size:13px;color:var(--muted);margin:0 0 10px}
+#sheet-body .sync-rej + .sync-rej{margin-top:8px}
+#sheet-body .sync-rej{margin-bottom:10px}
+.sync-waiting{font-size:13px;padding:4px 0}
+.unsynced{display:inline-block;width:7px;height:7px;border-radius:50%;background:#f0a500;margin-left:6px;vertical-align:middle}
 #update-bar button{background:#fff;color:var(--accent);border:none;border-radius:12px;padding:4px 10px;font-size:12px;font-weight:600;cursor:pointer}
 
 /* ── Main scroll area ── */
@@ -661,7 +674,7 @@ a.ev-title:hover{text-decoration:underline}
 
 <div id="toast"></div>
 <div id="update-bar">New version available <button onclick="location.reload()">Reload</button></div>
-<div id="offline-bar"></div>
+<button id="offline-bar" onclick="App.openSheet('sync-issues')"></button>
 
 <script>
 const $ = id => document.getElementById(id);
@@ -850,18 +863,23 @@ App.copyStatus = async function() {
 };
 
 // ── Offline copy ──────────────────────────────────────────────────────────────
-// The last task list, projects and tags the server sent (kv store) and the
-// full details of every active task (details store, by id), so the tasks
-// can be read with no connection. /api/sync refreshes all of it; ordinary
-// reads keep their part of it current in between.
+// The last task list, projects and tags the server sent (kv store), full
+// details of tasks (details store, by id), and the outbox of task edits not
+// yet saved on the server, so tasks can be read and edited with no
+// connection. /api/sync refreshes the copy; ordinary reads keep their part
+// of it current in between.
 const Local = {
   _db: null,
   open() {
     return this._db = this._db || new Promise((resolve, reject) => {
-      const r = indexedDB.open('toledo', 1);
-      r.onupgradeneeded = () => {
-        r.result.createObjectStore('kv');
-        r.result.createObjectStore('details', { keyPath: 'id' });
+      const r = indexedDB.open('toledo', 2);
+      r.onupgradeneeded = e => {
+        const db = r.result;
+        if (e.oldVersion < 1) {
+          db.createObjectStore('kv');
+          db.createObjectStore('details', { keyPath: 'id' });
+        }
+        if (e.oldVersion < 2) db.createObjectStore('outbox', { keyPath: 'seq', autoIncrement: true });
       };
       r.onsuccess = () => resolve(r.result);
       r.onerror = () => reject(r.error);
@@ -882,6 +900,9 @@ const Local = {
   put(key, value) { return this.run('kv', 'readwrite', tx => { tx.objectStore('kv').put(value, key); }); },
   detail(id) { return this.run('details', 'readonly', tx => tx.objectStore('details').get(id)); },
   putDetail(d) { return this.run('details', 'readwrite', tx => { tx.objectStore('details').put(d); }); },
+  outbox() { return this.run('outbox', 'readonly', tx => tx.objectStore('outbox').getAll()); },
+  putOutbox(e) { return this.run('outbox', 'readwrite', tx => tx.objectStore('outbox').put(e)); },
+  dropOutbox(seq) { return this.run('outbox', 'readwrite', tx => { tx.objectStore('outbox').delete(seq); }); },
   saveSnapshot(snap) {
     return this.run(['kv', 'details'], 'readwrite', tx => {
       const kv = tx.objectStore('kv'), details = tx.objectStore('details');
@@ -897,32 +918,257 @@ const Local = {
 // The offline copy is a convenience: failing to write it never fails the action.
 const keepLocal = p => p.catch(e => console.warn('Offline copy not updated:', e));
 
+function uuid() {
+  if (crypto.randomUUID) return crypto.randomUUID();
+  const b = crypto.getRandomValues(new Uint8Array(16));
+  b[6] = (b[6] & 15) | 64; b[8] = (b[8] & 63) | 128;
+  const h = [...b].map(x => x.toString(16).padStart(2, '0')).join('');
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+}
+
+const localDate = (d = new Date()) => d.toLocaleDateString('en-CA');
+
 // Overdue as of today, for task data that may have been saved days ago.
 function refreshOverdue(tasks) {
-  const today = new Date().toLocaleDateString('en-CA');
-  const walk = t => {
-    t.overdue = !!(t.due && t.due < today && t.state === 'active');
-    if (t.subtasks) [...t.subtasks.active, ...t.subtasks.completed].forEach(walk);
-  };
-  tasks.forEach(walk);
+  const today = localDate();
+  walkTasks(tasks, t => { t.overdue = !!(t.due && t.due < today && t.state === 'active'); });
   return tasks;
 }
 
+// Call fn(node, siblings, parent) for every task in a forest and every
+// subtask below them; siblings is the array that holds node.
+function walkTasks(forest, fn) {
+  const visit = (nodes, parent) => {
+    for (const n of [...nodes]) {
+      fn(n, nodes, parent);
+      if (n.subtasks) { visit(n.subtasks.active, n); visit(n.subtasks.completed, n); }
+    }
+  };
+  visit(forest, null);
+}
+
+// Tasks made offline have a temporary id, '$' + the id of the op that made
+// them, until the server gives them a number. A ref is '#id' or that.
+const refOf = id => typeof id === 'number' ? '#' + id : id;
+const idOf = ref => /^#\d+$/.test(ref) ? Number(ref.slice(1)) : ref;
+
+// ── Outbox ────────────────────────────────────────────────────────────────────
+// Task edits are queued as ops, shown at once, and sent to /api/sync as soon
+// as the server can be reached. What's on screen is the server's last copy
+// with the queued ops replayed on top; the copy itself is never edited.
+// An entry is {seq, id, op, base_rev, args, at, status} plus what the server
+// said. status is
+//   pending   not applied yet (sent or not)
+//   rejected  refused by the server; waits for Reapply or Discard, and holds
+//             back later ops on the same task until then
+//   applied   kept only while a later op on the same task is pending, and
+//             sent again with it, so the server treats the two as a chain
+//             rather than a conflict
+const CREATES = new Set(['create_task', 'add_subtask']);
+
+const Outbox = {
+  entries: [],
+  async load() {
+    this.entries = (await Local.outbox().catch(() => null) || []).sort((a, b) => a.seq - b.seq);
+  },
+  async add(e) {
+    try { e.seq = await Local.putOutbox(e); }
+    catch (err) {
+      console.warn('Outbox not saved:', err);   // still works until the page closes
+      e.seq = (this.entries.at(-1)?.seq || 0) + 1;
+    }
+    this.entries.push(e);
+  },
+  save(e) { return keepLocal(Local.putOutbox(e)); },
+  async drop(e) {
+    this.entries = this.entries.filter(x => x !== e);
+    await keepLocal(Local.dropOutbox(e.seq));
+  },
+  pending() { return this.entries.filter(e => e.status === 'pending'); },
+  rejected() { return this.entries.filter(e => e.status === 'rejected'); },
+  // Refs whose pending ops must wait: tasks with a rejected op, tasks made
+  // by a rejected or waiting create, and so on down.
+  blocked() {
+    const blocked = new Set();
+    for (const e of this.entries) {
+      const stuck = e.status === 'rejected' || (e.status === 'pending' && blocked.has(e.args.task));
+      if (!stuck) continue;
+      if (CREATES.has(e.op)) blocked.add('$' + e.id);
+      else if (e.args.task) blocked.add(e.args.task);
+    }
+    return blocked;
+  },
+  // The ops to send: pending ones not held back, and applied ones a later
+  // pending op on the same task chains from.
+  sendable() {
+    const blocked = this.blocked();
+    return this.entries.filter(e =>
+      (e.status === 'pending' && !blocked.has(e.args.task)) || e.status === 'applied');
+  },
+  // Ids (numbers, or temporary ids) of tasks with ops that haven't been saved.
+  unsavedIds() {
+    const ids = new Set();
+    for (const e of this.entries) {
+      if (e.status === 'applied') continue;
+      if (CREATES.has(e.op)) ids.add('$' + e.id);
+      if (e.args.task) ids.add(idOf(e.args.task));
+    }
+    return ids;
+  },
+};
+
+// Queue an edit to a task (a task dict, or null for create_task), show it,
+// and send it. Returns the entry.
+App.write = async function(op, task, args = {}) {
+  const e = {
+    id: uuid(), op, at: new Date().toISOString(), status: 'pending',
+    base_rev: task?.rev || 0,
+    args: task ? { task: task.ref, ...args } : { ...args },
+  };
+  await Outbox.add(e);
+  App.refreshView();
+  App.sync();
+  return e;
+};
+
+// ── Replay ────────────────────────────────────────────────────────────────────
+function newTask(id, a, at) {
+  return {
+    id, ref: id, name: String(a.name || '').trim(), state: 'active',
+    priority: Number(a.priority) || 50, project: a.project || Object.keys(App.projects)[0] || 'GEN',
+    tags: parseTagList(a.tags), inherited_tags: [], due: a.due || null,
+    recurrence: Number(a.recurrence) || null, overdue: false, updated: at, rev: 0,
+    ancestors: [], parent: null, subtasks: { active: [], completed: [] },
+    description: a.description || '', notes: [], worklog: '', log: [],
+  };
+}
+
+function parseTagList(tags) {
+  const list = Array.isArray(tags) ? tags : String(tags || '').split(',');
+  return [...new Set(list.map(t => String(t).trim().replace(/^#/, '').toLowerCase().split(/\s+/).join('-')).filter(Boolean))];
+}
+
+// Where a state change leaves a task: subtasks move between their parent's
+// active and completed lists; an archived top-level task leaves the list.
+function setTaskState(n, siblings, parent, state) {
+  n.state = state;
+  if (parent) {
+    const from = parent.subtasks.active.includes(n) ? parent.subtasks.active : parent.subtasks.completed;
+    const to = parent.subtasks[state === 'completed' ? 'completed' : 'active'];
+    if (from !== to) { from.splice(from.indexOf(n), 1); to.push(n); }
+  } else if (state === 'archive') {
+    siblings.splice(siblings.indexOf(n), 1);
+  }
+}
+
+// Apply one queued op to a forest of task dicts (the task list, or a
+// detail's tree). want is the id of a task whose detail is being built,
+// so a subtask made offline gets one even when its parent isn't in view.
+function applyOp(forest, e, want) {
+  const a = e.args, id = a.task ? idOf(a.task) : null, mine = '$' + e.id;
+  const each = fn => walkTasks(forest, (n, sib, parent) => { if (n.id === id) fn(n, sib, parent); });
+  switch (e.op) {
+    case 'create_task':
+      forest.push(newTask(mine, a, e.at));
+      break;
+    case 'add_subtask': {
+      let placed = false;
+      each(n => {
+        const s = newTask(mine, { ...a, project: n.project }, e.at);
+        s.parent = { id: n.id, name: n.name };
+        s.inherited_tags = [...n.tags];
+        s.tags = [...n.tags];
+        n.subtasks.active.push(s);
+        placed = true;
+      });
+      if (!placed && want === mine) {
+        const s = newTask(mine, a, e.at);
+        s.parent = { id, name: '' };
+        forest.push(s);
+      }
+      break;
+    }
+    case 'add_note':
+      each(n => { if (n.notes) n.notes.push({ id: null, ts: e.at, text: a.note, source: 'web', unsaved: true }); });
+      break;
+    case 'rename_task':        each(n => { n.name = a.name; }); break;
+    case 'update_description': each(n => { n.description = a.description || ''; }); break;
+    case 'set_due':            each(n => { n.due = a.due || null; }); break;
+    case 'set_recurrence':     each(n => { n.recurrence = Number(a.interval) || null; }); break;
+    case 'reprioritize_task':  each(n => { n.priority = Number(a.priority); }); break;
+    case 'reproject_task':     each(n => walkTasks([n], s => { s.project = a.project; })); break;
+    case 'tag_task':           each(n => { n.tags = [...new Set([...n.tags, ...parseTagList(a.tags)])].sort(); }); break;
+    case 'untag_task': {
+      const drop = parseTagList(a.tags);
+      each(n => { n.tags = n.tags.filter(t => !drop.includes(t) || (n.inherited_tags || []).includes(t)); });
+      break;
+    }
+    case 'done_task':
+      each((n, sib, parent) => {
+        if (n.state !== 'active') return;
+        if (!n.recurrence) return setTaskState(n, sib, parent, 'completed');
+        const base = new Date((n.due || localDate(new Date(a.done_at || e.at))) + 'T00:00:00');
+        base.setDate(base.getDate() + n.recurrence);
+        n.due = localDate(base);
+      });
+      break;
+    case 'move_task':          each((n, sib, parent) => setTaskState(n, sib, parent, a.state)); break;
+    case 'delete_task':
+      each((n, sib) => sib.splice(sib.indexOf(n), 1));
+      break;
+  }
+}
+
+// The task list as it stands with the queued ops.
+function replayTasks(list) {
+  App.unsaved = Outbox.unsavedIds();
+  const forest = structuredClone(list || []);
+  for (const e of Outbox.pending()) applyOp(forest, e);
+  forest.sort((x, y) => (y.priority - x.priority) || (x.due || '9999').localeCompare(y.due || '9999'));
+  return refreshOverdue(forest);
+}
+
+// A task's detail as it stands with the queued ops; base is the server's
+// copy (none for a task made offline). Null if the task is gone.
+function replayDetail(base, id) {
+  const forest = base ? [structuredClone(base)] : [];
+  for (const e of Outbox.pending()) applyOp(forest, e, id);
+  let found = null;
+  walkTasks(forest, n => { if (n.id === id && !found) found = n; });
+  if (!found) return null;
+  found.notes = found.notes || [];
+  found.description = found.description ?? '';
+  return refreshOverdue([found])[0];
+}
+
+// ── Showing the data ──────────────────────────────────────────────────────────
 App.offline = false;
+App.base = { tasks: [] };   // the server's task list, before replay
+App.details = {};           // the server's task details by id, before replay
+App.snapshotIds = new Set(); // the tasks the last snapshot had details of
+App.unsaved = new Set();     // ids of tasks with edits not saved yet
 
 App.setOffline = function(on) {
   if (App.offline === on) return;
   App.offline = on;
-  App.showOfflineBar();
-  if (!on) App.syncAndRender();   // back online: catch up
+  App.showSyncBar();
+  if (!on) App.sync();   // back online: catch up
 };
 
-App.showOfflineBar = async function() {
+// The pill at the bottom: offline, edits waiting, or edits refused.
+App.showSyncBar = async function() {
   const bar = $('offline-bar');
-  bar.classList.toggle('show', App.offline);
-  if (!App.offline) return;
-  const at = await Local.get('syncedAt').catch(() => null);
-  bar.textContent = at ? `Offline · tasks as of ${App.ago(at)}` : 'Offline';
+  const waiting = Outbox.pending().length, refused = Outbox.rejected().length;
+  const parts = [];
+  if (App.offline) {
+    const at = await Local.get('syncedAt').catch(() => null);
+    parts.push(at ? `Offline · tasks as of ${App.ago(at)}` : 'Offline');
+  }
+  if (waiting) parts.push(`${waiting} change${waiting === 1 ? '' : 's'} waiting`);
+  if (refused) parts.push(`⚠ ${refused} not saved`);
+  bar.textContent = parts.join(' · ');
+  bar.classList.toggle('show', parts.length > 0);
+  bar.classList.toggle('warn', refused > 0);
 };
 
 App.ago = function(iso) {
@@ -933,63 +1179,250 @@ App.ago = function(iso) {
   return new Date(iso).toLocaleDateString([], { month: 'short', day: 'numeric' });
 };
 
-// Fetch a fresh snapshot from the server and save it for offline use.
-// Resolves true once the app holds it, false if the server couldn't be reached.
+// Redraw from the server's copy plus the queued ops.
+App.refreshView = function() {
+  if (App.view !== 'archive') App.tasks = replayTasks(App.base.tasks);
+  if (App.task) {
+    const d = replayDetail(App.details[App.task.id] || null, App.task.id);
+    if (d) App.task = d;
+  }
+  if (App.view === 'tasks') App.renderMain();
+  if (App.task && App.panelOpen()) App.renderPanel();
+  if (App.sheetType === 'sync-issues' && $('sheet').classList.contains('open')) $('sheet-body').innerHTML = App.syncIssuesBody();
+  App.showSyncBar();
+};
+
+// Send the outbox and take a fresh snapshot back. Resolves true once the
+// app holds it, false if the server couldn't be reached. A call while one
+// is running makes that one go round again, for ops queued meanwhile.
 App.sync = function() {
-  if (App._syncing) return App._syncing;
+  if (App._syncing) { App._syncAgain = true; return App._syncing; }
   App._syncing = (async () => {
+    let ok = false;
     try {
-      const { snapshot } = await api('POST', '/api/sync', { ops: [] });
-      App.applySnapshot(snapshot);
-      App.syncedAt = Date.now();
-      await keepLocal(Local.saveSnapshot(snapshot));
-      return true;
+      do {
+        App._syncAgain = false;
+        const send = Outbox.sendable();
+        const res = await api('POST', '/api/sync', {
+          ops: send.map(e => ({ id: e.id, op: e.op, base_rev: e.base_rev, args: e.args })),
+        });
+        await App.takeResults(send, res.results);
+        App.applySnapshot(res.snapshot);
+        App.syncedAt = Date.now();
+        await keepLocal(Local.saveSnapshot(res.snapshot));
+        ok = true;
+      } while (App._syncAgain);
     } catch (e) {
-      if (!(e instanceof OfflineError)) App.toast('✗ ' + e.message);
-      return false;
+      if (!(e instanceof OfflineError)) App.toast('✗ Sync: ' + e.message);
     } finally {
       App._syncing = null;
     }
+    App.refreshView();
+    if (ok && App.view === 'archive') App.loadTasks().then(() => App.renderMain());
+    // A task that left the active list isn't in the snapshot: reread it.
+    if (ok && App.task && App.panelOpen() && typeof App.task.id === 'number' && !App.snapshotIds.has(String(App.task.id))) {
+      App.refreshTask(App.task.ref).catch(() => {});
+    }
+    return ok;
   })();
   return App._syncing;
 };
 
-App.applySnapshot = function(snap) {
-  if (App.view !== 'archive') App.tasks = refreshOverdue(snap.tasks);
-  App.projects = snap.projects;
-  App.tags = snap.tags;
+App.takeResults = async function(sent, results) {
+  const byId = Object.fromEntries(sent.map(e => [e.id, e]));
+  let refused = 0;
+  for (const r of results) {
+    const e = byId[r.id];
+    if (!e || r.status === 'held') continue;
+    if (r.status === 'applied') {
+      if (e.status !== 'applied' && CREATES.has(e.op)) App.giveId('$' + e.id, r.task_id);
+      Object.assign(e, { status: 'applied', task_id: r.task_id });
+    } else {
+      if (e.status !== 'rejected') refused++;
+      Object.assign(e, { status: 'rejected', task_id: r.task_id, error: r.error, conflict: r.conflict || null });
+    }
+    await Outbox.save(e);
+  }
+  // Applied ops stay only while a later pending op on the same task needs them.
+  for (const e of Outbox.entries.filter(x => x.status === 'applied')) {
+    const ref = refOf(e.task_id);
+    const needed = Outbox.entries.some(p => p.status === 'pending' && p.seq > e.seq && p.args.task === ref);
+    if (!needed) await Outbox.drop(e);
+  }
+  if (refused) App.toast(`⚠ ${refused} change${refused === 1 ? '' : 's'} couldn't be saved`, 4000);
 };
 
-// Sync, then redraw the task list if it is on screen.
-App.syncAndRender = async function() {
-  if (await App.sync() && App.view === 'tasks') App.renderMain();
+// A task made offline now exists on the server: point what refers to it at its id.
+App.giveId = function(temp, id) {
+  const ref = '#' + id;
+  for (const e of Outbox.entries) {
+    if (e.args.task === temp) { e.args.task = ref; Outbox.save(e); }
+  }
+  if (App.task?.id === temp) App.task = { ...App.task, id, ref };
+  if (App.noteDrafts[temp] !== undefined) { App.noteDrafts[ref] = App.noteDrafts[temp]; delete App.noteDrafts[temp]; }
+};
+
+// ── Edits the server refused ─────────────────────────────────────────────────
+function describeOp(e) {
+  const a = e.args, short = t => { t = String(t || '').trim(); return t.length > 40 ? t.slice(0, 40) + '…' : t; };
+  switch (e.op) {
+    case 'create_task':        return `Create "${short(a.name)}"`;
+    case 'add_subtask':        return `Add subtask "${short(a.name)}"`;
+    case 'add_note':           return `Add note "${short(a.note)}"`;
+    case 'rename_task':        return `Rename to "${short(a.name)}"`;
+    case 'update_description': return 'Edit the description';
+    case 'set_due':            return a.due ? `Set due ${a.due}` : 'Clear the due date';
+    case 'set_recurrence':     return Number(a.interval) ? `Repeat every ${a.interval}d` : 'Stop repeating';
+    case 'reprioritize_task':  return `Set priority ${a.priority}`;
+    case 'reproject_task':     return `Move to ${projName(a.project)}`;
+    case 'tag_task':           return `Tag ${hashTags(parseTagList(a.tags))}`;
+    case 'untag_task':         return `Untag ${hashTags(parseTagList(a.tags))}`;
+    case 'done_task':          return 'Complete';
+    case 'move_task':          return `Mark ${a.state}`;
+    case 'delete_task':        return 'Delete';
+  }
+  return e.op;
+}
+
+// The server's current copy of a task (list entry or detail), if it has one.
+App.serverTask = function(id) {
+  let found = null;
+  walkTasks(App.base.tasks, n => { if (n.id === id && !found) found = n; });
+  const d = App.details[id];
+  return found && d ? (found.rev >= d.rev ? found : d) : found || d || null;
+};
+
+App.taskLabel = function(e) {
+  const ref = e.args.task;
+  if (!ref) return 'New task';
+  const t = App.serverTask(idOf(ref)) || replayTasks(App.base.tasks).find(n => n.id === idOf(ref));
+  return t ? t.name : ref;
+};
+
+// One refused edit: what it tried, why it failed, and what to do about it.
+App.rejectedRow = function(e, withTask) {
+  const c = e.conflict;
+  const show = v => v == null || v === '' ? 'none' : String(v).length > 120 ? String(v).slice(0, 120) + '…' : String(v);
+  const detail = c
+    ? `Changed elsewhere since: ${esc(c.field)} is now <b>${esc(show(c.current))}</b>`
+    : esc(e.error || 'Refused by the server');
+  return `<div class="sync-rej">
+    <div class="sync-rej-what">${withTask ? `<b>${esc(App.taskLabel(e))}</b> · ` : ''}${esc(describeOp(e))}</div>
+    <div class="sync-rej-why">${detail}</div>
+    <div class="sync-rej-acts">
+      ${e.task_id || !e.args.task ? `<button class="btn btn-p" onclick="App.reapply(${e.seq})">Reapply</button>` : ''}
+      <button class="btn btn-s" onclick="App.discard(${e.seq})">Discard</button>
+    </div>
+  </div>`;
+};
+
+// What the open task has waiting or refused, shown at the top of its panel.
+App.syncNotes = function(tk) {
+  const mine = Outbox.entries.filter(e => e.status !== 'applied' &&
+    (idOf(e.args.task || '') === tk.id || (e.op === 'create_task' && '$' + e.id === tk.id)));
+  const refused = mine.filter(e => e.status === 'rejected');
+  const waiting = mine.length - refused.length;
+  let html = refused.map(e => App.rejectedRow(e, false)).join('');
+  if (refused.length && waiting) html += `<div class="sync-wait">${waiting} later change${waiting === 1 ? ' waits' : 's wait'} until ${refused.length === 1 ? 'this is' : 'these are'} sorted out.</div>`;
+  else if (waiting) html += `<div class="sync-wait">${waiting} change${waiting === 1 ? '' : 's'} waiting to sync</div>`;
+  return html ? `<div class="psec sync-sec">${html}</div>` : '';
+};
+
+App.syncIssuesBody = function() {
+  const refused = Outbox.rejected(), waiting = Outbox.pending();
+  let html = '';
+  if (refused.length) html += `<p class="sync-intro">These changes couldn't be saved. Reapply makes the change again over what's there now; Discard drops it.</p>`
+    + refused.map(e => App.rejectedRow(e, true)).join('');
+  if (waiting.length) html += `<div class="fg"><label>Waiting to sync</label>`
+    + waiting.map(e => `<div class="sync-waiting"><b>${esc(App.taskLabel(e))}</b> · ${esc(describeOp(e))}</div>`).join('') + `</div>`;
+  if (!html) html = `<p class="md-empty">Everything is saved.</p>`;
+  return html + `<div class="btn-row"><button class="btn btn-s" onclick="App.closeSheet()">Close</button></div>`;
+};
+
+// Make a refused edit again, over the task as the server has it now.
+App.reapply = async function(seq) {
+  const e = Outbox.entries.find(x => x.seq === seq);
+  if (!e) return;
+  let rev = 0;
+  if (e.args.task) {
+    const t = App.serverTask(idOf(e.args.task));
+    if (!t) { App.toast('That task no longer exists; discard the change instead'); return; }
+    rev = t.rev;
+  }
+  const oldTemp = '$' + e.id;
+  // The server keeps its answer to the old id, so this goes as a new op.
+  Object.assign(e, { id: uuid(), status: 'pending', base_rev: rev, error: null, conflict: null });
+  await Outbox.save(e);
+  if (CREATES.has(e.op)) {
+    // What was waiting on the task it makes now waits on the new op.
+    for (const x of Outbox.entries) {
+      if (x.args.task === oldTemp) { x.args.task = '$' + e.id; await Outbox.save(x); }
+    }
+  }
+  App.refreshView();
+  App.sync();
+};
+
+App.discard = async function(seq) {
+  const e = Outbox.entries.find(x => x.seq === seq);
+  if (!e) return;
+  await Outbox.drop(e);
+  // Without the task a create would have made, edits to it have nothing to apply to.
+  const gone = new Set(CREATES.has(e.op) ? ['$' + e.id] : []);
+  for (const x of [...Outbox.entries]) {
+    if (!gone.has(x.args.task)) continue;
+    if (CREATES.has(x.op)) gone.add('$' + x.id);
+    await Outbox.drop(x);
+  }
+  App.refreshView();
+  App.sync();   // anything it held back can go now
+};
+
+App.applySnapshot = function(snap) {
+  App.base.tasks = snap.tasks;
+  App.projects = snap.projects;
+  App.tags = snap.tags;
+  Object.assign(App.details, snap.details);
+  App.snapshotIds = new Set(Object.keys(snap.details));
+  if (App.view !== 'archive') App.tasks = replayTasks(App.base.tasks);
 };
 
 // Load what the last session saved, for a first paint before (or without) the network.
 App.loadLocal = async function() {
   try {
+    await Outbox.load();
     const [tasks, projects, tags] = await Promise.all(['tasks', 'projects', 'tags'].map(k => Local.get(k)));
     if (!tasks) return false;
-    App.applySnapshot({ tasks, projects: projects || {}, tags: tags || [] });
+    App.base.tasks = tasks;
+    App.projects = projects || {};
+    App.tags = tags || [];
+    App.tasks = replayTasks(tasks);
     return true;
   } catch (e) {
     return false;
   }
 };
 
-// A task's full details: from the server, or offline from the saved copy.
+// A task's full details with the queued ops applied: from the server, or
+// offline from the saved copy.
 App.fetchTask = async function(ref) {
-  try {
-    const d = await api('GET', '/api/tasks/' + encodeURIComponent(ref));
-    if (d.state === 'active' || d.parent) keepLocal(Local.putDetail(d));
-    return d;
-  } catch (e) {
-    if (!(e instanceof OfflineError)) throw e;
-    const d = await Local.detail(Number(String(ref).replace(/^#/, ''))).catch(() => null);
-    if (!d) throw new OfflineError("You're offline and this task isn't saved for offline use");
-    refreshOverdue([d]);
-    return d;
+  const id = idOf(ref);
+  if (typeof id === 'number') {
+    try {
+      const d = await api('GET', '/api/tasks/' + encodeURIComponent(ref));
+      App.details[id] = d;
+      if (d.state === 'active' || d.parent) keepLocal(Local.putDetail(d));
+    } catch (e) {
+      if (!(e instanceof OfflineError)) throw e;
+      if (!App.details[id]) App.details[id] = await Local.detail(id).catch(() => null) || undefined;
+    }
   }
+  const d = replayDetail(App.details[id] || null, id);
+  if (!d) {
+    throw new Error(typeof id === 'number' && !App.details[id]
+      ? "You're offline and this task isn't saved for offline use" : 'That task no longer exists');
+  }
+  return d;
 };
 
 // ── Init ──────────────────────────────────────────────────────────────────────
@@ -1001,11 +1434,12 @@ App.init = async function() {
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState !== 'visible') return;
     App.checkVersion();
-    if (!App.syncedAt || Date.now() - App.syncedAt > 60000) App.syncAndRender();
+    if (Outbox.sendable().length || !App.syncedAt || Date.now() - App.syncedAt > 60000) App.sync();
   });
-  window.addEventListener('online', () => App.syncAndRender());
+  window.addEventListener('online', () => App.sync());
   window.addEventListener('offline', () => App.setOffline(true));
   if (await App.loadLocal()) App.renderMain();
+  App.showSyncBar();
   if (!await App.sync() && !App.offline) {
     // Server reachable but sync failed: fall back to the plain reads.
     await Promise.all([App.loadTasks(), App.loadProjects(), App.loadTags()]);
@@ -1053,14 +1487,15 @@ App.loadTasks = async function() {
   // Archive is a separate view; tasks view always loads active+completed (filtered client-side)
   const archive = App.view === 'archive';
   try {
-    App.tasks = await api('GET', '/api/tasks' + (archive ? '?state=archive' : ''));
-    if (!archive) keepLocal(Local.put('tasks', App.tasks));
+    const tasks = await api('GET', '/api/tasks' + (archive ? '?state=archive' : ''));
+    if (archive) { App.tasks = tasks; return; }
+    App.base.tasks = tasks;
+    keepLocal(Local.put('tasks', tasks));
   } catch(e) {
     if (!(e instanceof OfflineError)) { App.toast('✗ ' + e.message); return; }
     if (archive) { App.tasks = []; App.toast('✗ The archive needs a connection'); return; }
-    const saved = await Local.get('tasks').catch(() => null);
-    if (saved) App.tasks = refreshOverdue(saved);
   }
+  App.tasks = replayTasks(App.base.tasks);
 };
 
 App.loadProjects = async function() {
@@ -1719,7 +2154,7 @@ App.buildCard = function(t, showState) {
     <div class="card-top">
       <span class="pri-badge" style="${priBadgeStyle(t.priority)}">${pl}</span>
       <span class="proj-tag" style="background:${pBg};color:${pColor}">${esc(projName(t.project))}</span>
-      <span class="task-name">${esc(t.name)}${t.parent ? ` <span class="card-parent">↑ ${esc(t.parent.name)}</span>` : ''}</span>
+      <span class="task-name">${esc(t.name)}${t.parent ? ` <span class="card-parent">↑ ${esc(t.parent.name)}</span>` : ''}${App.unsaved.has(t.id) ? '<span class="unsynced" title="Not saved on the server yet"></span>' : ''}</span>
     </div>
     <div class="card-meta">${tagHtml}${recHtml}${stateHtml}<span class="meta-right">${subHtml}${dueHtml}</span></div>
   </div>`;
@@ -2782,7 +3217,7 @@ App.renderPanel = function() {
   const above = tk.ancestors?.length ? tk.ancestors : (tk.parent ? [tk.parent] : []);
   const crumb = above.length
     ? `<div class="panel-crumbs">↑ ${above.map(a =>
-        `<button class="panel-crumb" onclick='App.openTask(${JSON.stringify('#' + a.id)})'>${esc(a.name)}</button>`
+        `<button class="panel-crumb" onclick='App.openTask(${JSON.stringify(refOf(a.id))})'>${esc(a.name)}</button>`
       ).join(' › ')}</div>`
     : '';
   $('panel-info').innerHTML = `${crumb}<h2>${esc(tk.name)}</h2><div class="panel-meta">${metaPills}</div>`;
@@ -2806,6 +3241,8 @@ App.renderPanel = function() {
 
   // Body sections
   let body = '';
+
+  body += App.syncNotes(tk);
 
   if (overdue) {
     body += `<div class="over-banner">⚠ Overdue since ${tk.due}</div>`;
@@ -2836,7 +3273,7 @@ App.renderPanel = function() {
         <button class="sub-check${s.done ? ' done' : ''}"
           onclick='${s.done ? `App.undoSubtask(${JSON.stringify(s.ref)})` : `App.doneSubtask(${JSON.stringify(s.ref)})`}'
           title="${s.done ? 'Mark incomplete' : 'Mark done'}"></button>
-        <span class="sub-name${s.done ? ' done' : ''}" onclick="App.openTask('#${s.id}')" title="Open subtask">${esc(s.name)}</span>
+        <span class="sub-name${s.done ? ' done' : ''}" onclick='App.openTask(${JSON.stringify(s.ref)})' title="Open subtask">${esc(s.name)}</span>
         ${subKids(s)}
         <button class="sub-rename" onclick='App.openSubRename(${JSON.stringify(s.ref)},${JSON.stringify(s.name)})' title="Rename">✎</button>
         <button class="sub-delete" onclick='App.deleteSubtask(${JSON.stringify(s.ref)},${JSON.stringify(s.name)})' title="Delete">🗑</button>
@@ -2855,6 +3292,10 @@ App.renderPanel = function() {
     wlogHtml = `<p class="md-empty">No notes yet.</p>`;
   } else {
     wlogHtml = [...tk.notes].reverse().map(n => {
+      if (n.unsaved) {
+        return `<div class="wlog-entry"><div class="wlog-ts">Waiting to sync</div>
+          <div class="wlog-text">${esc(n.text.trim())}</div></div>`;
+      }
       const ts = (n.ts || '').slice(0, 16).replace('T', ' ') + (n.source === 'chat' ? ' (Chat)' : '');
       if (App.noteEditing === n.id) {
         return `<div class="wlog-entry"><div class="wlog-ts">${esc(ts)}</div>
@@ -2921,81 +3362,76 @@ App.renderPanel = function() {
 };
 
 App.doAction = async function(action) {
-  if (!App.task) return;
-  try {
-    const d = await api('POST', `/api/tasks/${encodeURIComponent(App.task.ref)}/${action}`);
-    if (action === 'done' && d.recurring) {
-      App.toast(`↻ Next due: ${d.next_due}`);
-      App.task = await App.fetchTask(App.task.ref);
-      App.renderPanel();
-    } else {
-      App.toast(action === 'done' ? '✓ Completed' : action === 'archive' ? 'Archived' : 'Done');
-      App.leaveTask();
-    }
-    App.loadTasks().then(() => App.renderMain());
-  } catch(e) { App.toast('✗ ' + e.message); }
+  const tk = App.task;
+  if (!tk) return;
+  const done_at = new Date().toISOString();
+  if (action === 'done') {
+    await App.write('done_task', tk, { done_at });
+    if (tk.recurrence) { App.toast(`↻ Next due: ${App.task.due}`); return; }
+    App.toast('✓ Completed');
+  } else if (action === 'cancel') {
+    // Stop it repeating, then complete it.
+    await App.write('set_recurrence', tk, { interval: 0 });
+    await App.write('done_task', tk, { done_at });
+    App.toast('Recurrence cancelled');
+  } else if (action === 'archive') {
+    await App.write('move_task', tk, { state: 'archive' });
+    App.toast('Archived');
+  }
+  App.leaveTask();
 };
 
 // After closing out the open task: back to the parent for a subtask.
 App.leaveTask = function() {
-  if (App.task?.parent) App.openTask('#' + App.task.parent.id);
+  if (App.task?.parent) App.openTask(refOf(App.task.parent.id));
   else App.closePanel();
 };
 
 App.doMove = async function(state) {
   if (!App.task) return;
-  try {
-    await api('POST', `/api/tasks/${encodeURIComponent(App.task.ref)}/move`, { state });
-    App.toast(`→ ${state}`);
-    App.leaveTask();
-    App.loadTasks().then(() => App.renderMain());
-  } catch(e) { App.toast('✗ ' + e.message); }
+  await App.write('move_task', App.task, { state });
+  App.toast(`→ ${state}`);
+  App.leaveTask();
+};
+
+// A task in the open task's tree, by ref.
+App.findInTask = function(ref) {
+  let found = null;
+  if (App.task) walkTasks([App.task], n => { if (n.ref === ref && !found) found = n; });
+  return found;
 };
 
 App.doneSubtask = async function(subRef) {
-  if (!App.task) return;
-  try {
-    await api('POST', `/api/tasks/${encodeURIComponent(App.task.ref)}/subdone`, { sub: subRef });
-    App.task = await App.fetchTask(App.task.ref);
-    App.renderPanel();
-    App.toast('✓ Subtask done');
-  } catch(e) { App.toast('✗ ' + e.message); }
+  const sub = App.findInTask(subRef);
+  if (!sub) return;
+  await App.write('done_task', sub, { done_at: new Date().toISOString() });
+  App.toast('✓ Subtask done');
 };
 
 App.undoSubtask = async function(subRef) {
-  if (!App.task) return;
-  try {
-    await api('POST', `/api/tasks/${encodeURIComponent(App.task.ref)}/subundo`, { sub: subRef });
-    App.task = await App.fetchTask(App.task.ref);
-    App.renderPanel();
-    App.toast('↩ Subtask reopened');
-  } catch(e) { App.toast('✗ ' + e.message); }
+  const sub = App.findInTask(subRef);
+  if (!sub) return;
+  await App.write('move_task', sub, { state: 'active' });
+  App.toast('↩ Subtask reopened');
 };
 
 App.deleteSubtask = async function(subRef, subName) {
-  if (!App.task) return;
+  const sub = App.findInTask(subRef);
+  if (!sub) return;
   // Everything below it goes too.
   const count = t => [...t.subtasks.active, ...t.subtasks.completed].reduce((n, c) => n + 1 + count(c), 0);
-  const sub = [...App.task.subtasks.active, ...App.task.subtasks.completed].find(s => s.ref === subRef);
-  const below = sub ? count(sub) : 0;
+  const below = count(sub);
   const also = below ? ` and the ${below} subtask${below == 1 ? '' : 's'} under it` : '';
   if (!confirm(`Delete subtask "${subName}"${also}? This cannot be undone.`)) return;
-  try {
-    await api('DELETE', `/api/tasks/${encodeURIComponent(App.task.ref)}/sub/${encodeURIComponent(subRef)}`);
-    App.task = await App.fetchTask(App.task.ref);
-    App.renderPanel();
-    App.toast('🗑 Subtask deleted');
-  } catch(e) { App.toast('✗ ' + e.message); }
+  await App.write('delete_task', sub);
+  App.toast('🗑 Subtask deleted');
 };
 
 App.confirmDelete = async function() {
   if (!App.task || !confirm(`Delete "${App.task.name}"? This cannot be undone.`)) return;
-  try {
-    await api('DELETE', `/api/tasks/${encodeURIComponent(App.task.ref)}`);
-    App.leaveTask();
-    App.toast('Deleted');
-    App.loadTasks().then(() => App.renderMain());
-  } catch(e) { App.toast('✗ ' + e.message); }
+  await App.write('delete_task', App.task);
+  App.leaveTask();
+  App.toast('Deleted');
 };
 
 // ── Bottom sheet ──────────────────────────────────────────────────────────────
@@ -3160,6 +3596,10 @@ App.openSheet = function(type) {
       title: 'About Toledo',
       body: () => App.aboutBody(),
     },
+    'sync-issues': {
+      title: 'Unsaved changes',
+      body: () => App.syncIssuesBody(),
+    },
   };
 
   const cfg = configs[type];
@@ -3184,21 +3624,17 @@ App.closeSheet = function() {
 App.submitNewTask = async function() {
   const name = $('f-name')?.value.trim();
   if (!name) { App.toast('Name is required'); return; }
-  const recur = parseInt($('f-recur')?.value || '0') || null;
-  try {
-    await api('POST', '/api/tasks', {
-      name, recur,
-      priority:    parseInt($('f-pri')?.value || '50'),
-      project:     ($('f-proj')?.value || 'GEN').toUpperCase(),
-      due:         $('f-due')?.value || null,
-      description: $('f-desc')?.value.trim() || null,
-      tags:        $('f-tags')?.value || null,
-    });
-    App.closeSheet();
-    App.toast('✓ Task created');
-    await Promise.all([App.loadTasks(), App.loadTags()]);
-    App.renderMain();
-  } catch(e) { App.toast('✗ ' + e.message); }
+  await App.write('create_task', null, {
+    name,
+    recurrence:  parseInt($('f-recur')?.value || '0') || null,
+    priority:    parseInt($('f-pri')?.value || '50'),
+    project:     ($('f-proj')?.value || 'GEN').toUpperCase(),
+    due:         $('f-due')?.value || null,
+    description: $('f-desc')?.value.trim() || null,
+    tags:        $('f-tags')?.value || null,
+  });
+  App.closeSheet();
+  App.toast('✓ Task created');
 };
 
 // Unsent note text per task, so a re-render or closing the panel keeps it.
@@ -3220,21 +3656,10 @@ App.submitNote = async function() {
   const input = $('note-input'), btn = $('note-submit');
   const text = input?.value.trim();
   if (!text || !App.task || btn.disabled) return;
-  const ref = App.task.ref;
-  btn.disabled = true;
-  try {
-    await api('POST', `/api/tasks/${encodeURIComponent(ref)}/note`, { text });
-    delete App.noteDrafts[ref];
-    App.toast('✓ Note added');
-    const updated = await App.fetchTask(ref);
-    if (App.task?.ref !== ref) return;  // moved on to another task meanwhile
-    App.task = updated;
-    App.renderPanel();
-    $('note-input')?.focus();
-  } catch(e) {
-    btn.disabled = false;
-    App.toast('✗ ' + e.message);
-  }
+  delete App.noteDrafts[App.task.ref];
+  await App.write('add_note', App.task, { note: text });
+  App.toast('✓ Note added');
+  $('note-input')?.focus();
 };
 
 App.noteEditing = null;
@@ -3289,30 +3714,21 @@ App.deleteNote = async function(id) {
 App.submitSubtask = async function() {
   const name = $('f-name')?.value.trim();
   if (!name || !App.task) { App.toast('Name required'); return; }
-  try {
-    await api('POST', `/api/tasks/${encodeURIComponent(App.task.ref)}/sub`, {
-      name,
-      priority: parseInt($('f-pri')?.value || '50'),
-      due:      $('f-due')?.value || null,
-    });
-    App.closeSheet();
-    App.task = await App.fetchTask(App.task.ref);
-    App.renderPanel();
-    App.toast('✓ Subtask added');
-  } catch(e) { App.toast('✗ ' + e.message); }
+  await App.write('add_subtask', App.task, {
+    name,
+    priority: parseInt($('f-pri')?.value || '50'),
+    due:      $('f-due')?.value || null,
+  });
+  App.closeSheet();
+  App.toast('✓ Subtask added');
 };
 
 App.submitDue = async function() {
   const date = $('f-due')?.value;
   if (!date || !App.task) { App.toast('Date required'); return; }
-  try {
-    await api('POST', `/api/tasks/${encodeURIComponent(App.task.ref)}/due`, { date });
-    App.closeSheet();
-    App.task = await App.fetchTask(App.task.ref);
-    App.renderPanel();
-    App.toast('✓ Due date set');
-    App.loadTasks().then(() => App.renderMain());
-  } catch(e) { App.toast('✗ ' + e.message); }
+  await App.write('set_due', App.task, { due: date });
+  App.closeSheet();
+  App.toast('✓ Due date set');
 };
 
 App.setPriQuick = function(val) {
@@ -3363,14 +3779,9 @@ App.tagSheetBody = function() {
 // Apply a tag change to the open task and redraw the sheet in place.
 App.changeTags = async function(method, tags) {
   if (!App.task) return;
-  try {
-    App.task = { ...App.task, ...await api(method, `/api/tasks/${encodeURIComponent(App.task.ref)}/tags`, { tags }) };
-    await App.loadTags();
-    $('sheet-body').innerHTML = App.tagSheetBody();
-    $('f-tags')?.focus();
-    App.renderPanel();
-    App.loadTasks().then(() => App.renderMain());
-  } catch(e) { App.toast('✗ ' + e.message); }
+  await App.write(method === 'DELETE' ? 'untag_task' : 'tag_task', App.task, { tags });
+  $('sheet-body').innerHTML = App.tagSheetBody();
+  $('f-tags')?.focus();
 };
 
 App.tagTask = function(tag) {
@@ -3386,52 +3797,33 @@ App.untagTask = function(tag) {
 App.submitReproject = async function() {
   const proj = $('f-proj')?.value;
   if (!proj || !App.task) { App.toast('Project required'); return; }
-  try {
-    const updated = await api('POST', `/api/tasks/${encodeURIComponent(App.task.ref)}/reproject`, { project: proj });
-    App.closeSheet();
-    App.task = await App.fetchTask(updated.ref);
-    App.renderPanel();
-    App.toast(`✓ Project → ${projName(proj)}`);
-    App.loadTasks().then(() => App.renderMain());
-  } catch(e) { App.toast('✗ ' + e.message); }
+  await App.write('reproject_task', App.task, { project: proj });
+  App.closeSheet();
+  App.toast(`✓ Project → ${projName(proj)}`);
 };
 
 App.submitReprioritize = async function() {
   const pri = parseInt($('f-pri')?.value);
   if (!pri || !App.task) { App.toast('Priority required'); return; }
-  try {
-    const updated = await api('POST', `/api/tasks/${encodeURIComponent(App.task.ref)}/reprioritize`, { priority: pri });
-    App.closeSheet();
-    App.task = await App.fetchTask(updated.ref);
-    App.renderPanel();
-    App.toast(`✓ Priority → ${pri}`);
-    App.loadTasks().then(() => App.renderMain());
-  } catch(e) { App.toast('✗ ' + e.message); }
+  await App.write('reprioritize_task', App.task, { priority: pri });
+  App.closeSheet();
+  App.toast(`✓ Priority → ${pri}`);
 };
 
 App.submitEditDesc = async function() {
   const text = $('f-desc')?.value;
   if (text == null || !App.task) return;
-  try {
-    await api('POST', `/api/tasks/${encodeURIComponent(App.task.ref)}/edit`, { text });
-    App.closeSheet();
-    App.task = await App.fetchTask(App.task.ref);
-    App.renderPanel();
-    App.toast('✓ Description updated');
-  } catch(e) { App.toast('✗ ' + e.message); }
+  await App.write('update_description', App.task, { description: text });
+  App.closeSheet();
+  App.toast('✓ Description updated');
 };
 
 App.submitRenameTask = async function() {
   const name = $('f-rename')?.value.trim();
   if (!name || !App.task) { App.toast('Name required'); return; }
-  try {
-    const updated = await api('POST', `/api/tasks/${encodeURIComponent(App.task.ref)}/rename`, { name });
-    App.closeSheet();
-    App.task = await App.fetchTask(updated.ref);
-    App.renderPanel();
-    App.toast('✓ Renamed');
-    App.loadTasks().then(() => App.renderMain());
-  } catch(e) { App.toast('✗ ' + e.message); }
+  await App.write('rename_task', App.task, { name });
+  App.closeSheet();
+  App.toast('✓ Renamed');
 };
 
 App.openSubRename = function(ref, name) {
@@ -3441,15 +3833,11 @@ App.openSubRename = function(ref, name) {
 
 App.submitRenameSubtask = async function() {
   const name = $('f-rename')?.value.trim();
-  if (!name || !App.task || !App._renameSub) { App.toast('Name required'); return; }
-  try {
-    await api('POST', `/api/tasks/${encodeURIComponent(App.task.ref)}/subrename`,
-      { sub: App._renameSub.ref, name });
-    App.closeSheet();
-    App.task = await App.fetchTask(App.task.ref);
-    App.renderPanel();
-    App.toast('✓ Subtask renamed');
-  } catch(e) { App.toast('✗ ' + e.message); }
+  const sub = App._renameSub && App.findInTask(App._renameSub.ref);
+  if (!name || !sub) { App.toast('Name required'); return; }
+  await App.write('rename_task', sub, { name });
+  App.closeSheet();
+  App.toast('✓ Subtask renamed');
 };
 
 App.submitNewProject = async function() {
