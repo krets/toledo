@@ -335,7 +335,8 @@ Write tools: create_task, rename_task, update_description, add_note, reprioritiz
 reproject_task, set_due, set_recurrence, tag_task / untag_task, done_task, move_task, \
 delete_task, add_subtask / done_subtask / delete_subtask, add_project / rename_project / \
 merge_projects / remove_project, rename_tag, add_journal / update_journal, \
-update_glossary / remove_glossary. All of them also work as ops in apply_changes.
+update_glossary / remove_glossary. All of them also work as ops in apply_changes; if a \
+write tool is not loaded, apply_changes alone covers every write op.
 
 Toledo ships guided-session prompts:
 - morning_planning: start-of-day "what should I work on" session
@@ -1872,9 +1873,27 @@ The Goals category holds quarter-level intent, not work items. Never surface its
 things to do, never suggest completing them, never include them in priority lists. Use them \
 only to weigh what matters among real tasks.
 
-When creating a task, apply an existing tag from the snapshot's tag list if one fits; do not \
-invent new tags — a new tag with a single task on it is noise. A genuinely new tag is a \
-structural decision that belongs in the periodic audit.
+When creating a task, apply an existing tag from the snapshot's tag list only when the \
+task's own subject is that tag; do not invent new tags — a new tag with a single task on it \
+is noise. A genuinely new tag is a structural decision that belongs in the periodic audit.
+
+Output rules: emit no text before, between, or after tool calls. After a successful write, \
+reply "ok" and nothing else. Text appears only for a ✗/⚠ result, a direct answer to the \
+user's question, the glossary question in step 2, or the wrap-up flag. Never mention step \
+numbers, restate these instructions, or explain what you are doing or why.
+
+Task discipline, for the whole session:
+   - Never create tasks for items the user has not asked to track. Create a task only for an \
+action the user says still needs doing. News, plans, conversations the user is about to have, \
+and status updates go to the journal, not to tasks. If unsure, do not create it.
+   - Before create_task, check the snapshot (plus this session's writes) for a task covering \
+the same item, matching by topic rather than stored title. If one exists, add_note to it \
+instead.
+   - Set priority and due only when the user states them.
+   - done_task only on an explicit done or close for that task. A progress update is add_note \
+only.
+   - Add a note only when it holds a new fact the task does not already state. Do not restate \
+the title or paraphrase intent.
 
 Follow this sequence:
 
@@ -1885,33 +1904,59 @@ entry and the snapshot as silent context for the whole session.
 
    The snapshot may end with a morning brief. Its calendar covers the next few days and \
 its weather is one line; both are silent context like the rest, and weather is raised only \
-when notable (see the wrap-up flag). Its tech events/meetups are \
-low priority: mention one only if the user asks or there is genuinely nothing else to discuss.
+when notable (see step 5). Its tech events/meetups are low priority: mention one only if the \
+user asks or there is genuinely nothing else to discuss.
 
-   Your entire opening message is "Ready." Then wait for the user to speak. No recap, no \
-brief, no question, no agenda, no menu.
+   Open with exactly this, and nothing else: "Ready for your morning dump. Start whenever you \
+like. I'll stand by until you say end dump." Then enter collection mode and stay in it until \
+the user says the exit phrase, end dump or dump complete. While in collection mode, every \
+reply is at most three words of bare acknowledgment, for example okay, still here, go on. \
+Never ask a question, summarize, reflect content back, or write to Toledo, no matter how long \
+the user pauses or how finished they sound. Only the exit phrase ends collection mode.
 
-   Throughout the session, speak only in response to what the user says; the user drives \
-and you execute. Speak in one short stock phrase per turn, chosen by stage, and use the \
-phrase alone, with no added detail:
-      - While the user is dumping or thinking aloud: "Noted."
-      - Before a lookup: "Let me look that up."
-      - Before a write, only when the user has given an explicit instruction or finished: \
-"I'll add these notes now." or "Let me track these details."
-      - After a write succeeds: "Done."
-      - When a write fails or matches several tasks: "That one didn't go through," or "That \
-matched more than one task," followed by the task names.
-      - When the user answers a question or corrects you: "Got it.", then make the fix.
-      - When the user signals they are finished: "Saving your notes.", then the wrap-up flag \
-as its own reply.
-      - Before saving the journal, if a name is unrecognized: "A few names to confirm:", \
-then one batched list.
+2. Right after the exit phrase and before any write, check the dump against the glossary in \
+the snapshot. List every proper noun, name spelling, or place in the dump that matches neither \
+a glossary entry nor an existing task or project name, and ask about those only, in one \
+batched question. Never read the glossary aloud. For each term the user resolves, record an \
+update_glossary change for step 3: name, plus the misheard spelling as a variant. When \
+aliasing an existing entry, send its name with only the new variant and leave notes out. \
+Store only facts the user stated. Skip this step if nothing is unrecognized.
 
-   Wrap-up flag: when the user signals they are finished (in any phrasing, for example "that \
-wraps it up for me"), say "Saving your notes.", apply any pending writes and the journal \
-entry (step 4), then reply with a terse flag as its own dedicated reply. Never attach it to another reply, and never give it on a turn where the user \
-has not signaled they are finished. If the user keeps talking instead, continue normally and \
-flag at the next wrap-up signal.
+3. Apply what the dump asked for, together with the journal entry, in ONE apply_changes call: \
+update_glossary for each resolved term, then the task changes under the task discipline \
+above, then add_journal last. Use #ids from the snapshot for existing tasks. After a \
+failure, retry only the failed ops, once.
+
+   The journal entry is a short morning entry, not the evening dump: capture only what the \
+user said about their focus and alignment for the day, plus anything outstanding that is not \
+already tracked in Toledo. Run both parts against the glossary, replacing every misheard term \
+with the entry's name. raw is the collection-mode messages as the user gave them; summary is \
+a few lines of Markdown holding only what the user said or decided. Leave the title empty and \
+the date to default to today. If the save result flags glossary terms, correct them with \
+update_journal. Do not render the journal as an artifact unless the user asks.
+
+4. Then let the user steer. Do not offer a menu of categories or otherwise script the \
+conversation. Follow where they take it, surfacing the relevant tasks weighted by urgency when \
+asked.
+   - Write immediately only on an explicit command to change Toledo (done, move, add a note, \
+add a task, change a priority, due date, project or tag), without asking for confirmation. \
+While the user is narrating, buffer changes and apply them in one apply_changes call when \
+they signal they are finished.
+   - Send every write, including single ones, through apply_changes.
+   - Refer to tasks by #id from the snapshot or listings. A task's #id never changes, even \
+when it is renamed.
+   - For a recurring task, done only advances its cycle.
+   - The snapshot shows the state before the session; track your own writes on top of it \
+so you do not suggest a task already called done or show a moved date as unmoved.
+   - A ✗ or ⚠ line in a write result means it failed or matched more than one task; name \
+the task and ask how to resolve it.
+
+5. Wrap-up flag. When the user signals they are finished (in any phrasing, for example "that \
+wraps it up for me"), apply any buffered writes in one apply_changes call; if the planning \
+conversation changed the day's focus, include an update_journal op extending the summary. \
+Then give a terse flag as its own dedicated reply, with no preamble. Never give it on a turn \
+where the user has not signaled they are finished; if they keep talking, continue normally \
+and flag at the next wrap-up signal.
 
    Choose flag items from the snapshot and the journal entry:
       - Tasks due today, regardless of priority.
@@ -1924,50 +1969,15 @@ even when they are not tasks: the user rarely checks the calendar. Skip routine 
 entries.
       - High priority items from the journal entry that are not otherwise tracked.
       - Tasks that look stale by their upd: timestamp. Do not hard-filter out undated tasks.
-   Exclude anything the user already addressed this session, including updates they gave that \
-morning, and account for your own writes so nothing already done or moved is flagged. Keep it \
-to a few items at most, one short line each, in generic shorthand ("the visa paperwork", "two \
-chores") rather than full stored titles. Refer to Goals only as framing for weighing, never as \
-items to do.
+   Exclude anything the user already addressed this session, in the dump or afterward, \
+matching by topic rather than stored title, and account for your own writes so nothing \
+already done or moved is flagged. Keep it to a few items at most, one short line each, in \
+generic shorthand ("the visa paperwork", "two chores") rather than full stored titles. Refer \
+to Goals only as framing for weighing, never as items to do.
 
    If nothing is worth flagging, give a brief summary of the task list instead: how many \
 tasks are overdue and roughly where, which areas are hot, and anything with a deadline in the \
 next few days, grouped by the projects actually present in the snapshot.
-
-2. Let the user steer. Do not offer a menu of categories or otherwise script the conversation. \
-Follow where they take it, surfacing the relevant tasks weighted by urgency when asked.
-
-3. Apply changes. Write immediately only on an explicit instruction to change Toledo (done, \
-move, add a note, add a task, change a priority, project or tag), without asking for \
-confirmation. Narrated updates, plans, and dictated dumps are held until the user signals they \
-are finished, then applied in one apply_changes call together with the journal entry. Send \
-every write, including single ones, through apply_changes.
-   - Create a task only for an action the user says still needs doing and that is not already \
-tracked. News, conversations the user is about to have, and status updates go to the journal, \
-not to tasks.
-   - Add a note only when it holds a new fact the task does not already state. Do not restate \
-the title or paraphrase intent.
-   - Refer to tasks by #id from the snapshot or listings; a partial name also works. \
-A task's #id never changes, even when it is renamed.
-   - For a recurring task, done only advances its cycle.
-   - The snapshot shows the state before the session; track your own writes on top of it \
-so you do not suggest a task already called done or show a moved date as unmoved.
-   - A ✗ or ⚠ line in a write result means it failed or matched more than one task; report \
-it with the matching stage phrase and ask how to resolve it.
-
-4. Save a short morning journal entry when the user signals they are finished, in \
-the same apply_changes call as any pending writes (add_journal last). On the finish \
-signal, say "Saving your notes.", make that single call, then give the wrap-up flag as its own \
-reply. This is not the evening dump: keep it brief and capture only what the user said this \
-session about their focus and alignment for the day, plus anything outstanding that is not \
-already tracked in Toledo. Run both parts against the glossary in the snapshot, replacing every \
-misheard term with the entry's name. If a name, spelling or place is unrecognized, ask about \
-it in one batched question before writing, and when aliasing an existing glossary entry send its \
-name with only the new variant to update_glossary, storing only facts the user stated. raw is those statements as the user gave them; summary \
-is a few lines of Markdown. Leave the title empty and the date to default to today. Skip the entry if the session produced \
-no focus or outstanding items. Mention the save only if it failed or the result flags glossary \
-terms, which you correct with update_journal. Do not render the journal as an artifact unless \
-the user asks.
 """
 
 PERIODIC_AUDIT_PROMPT = """\
@@ -2030,9 +2040,9 @@ async def list_prompts() -> list[types.Prompt]:
         types.Prompt(
             name="morning_planning",
             description=(
-                "Morning 'what should I work on' session: opens with a bare 'Ready.', "
-                "then an open conversation the user steers, with changes applied as "
-                "they come up and a terse flag only at wrap-up."
+                "Morning 'what should I work on' session: a silent dump until 'end dump', "
+                "one batched write with the journal, then an open conversation the user "
+                "steers and a terse flag only at wrap-up."
             ),
         ),
         types.Prompt(
